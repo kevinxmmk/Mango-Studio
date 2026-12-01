@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! Android: the entry glue behind `crates/os-android`'s `android_main`. The private data
-//! folder becomes the app's user folder (`os-paths` reads `OPENSTUDIO_USER_DIR` on every
-//! platform), and the winit event loop is built on the NativeActivity's app. Everything
+//! Android: the entry glue behind `crates/os-android`'s `android_main`. The app's own folder
+//! on the shared storage becomes the app's user folder (`os-paths` reads `OPENSTUDIO_USER_DIR`
+//! on every platform), and the winit event loop is built on the NativeActivity's app. Everything
 //! after that is the desktop run (`main_body::run_from`): one stream, one window, the same
 //! project model. Touch as mouse is `crate::touch`.
 
@@ -27,18 +27,32 @@ pub(crate) fn audio_vm() -> Option<&'static JavaVM> {
 
 /// The NativeActivity's app thread runs this: the app lives as long as the activity does.
 pub fn run(app: AndroidApp) {
-    // The app's files live in the install's private folder, so no storage permission. Set before
-    // anything reads a path (the first read is `App::new`'s settings, in `run_from`); the public
-    // folder below takes the user one over when its grant is on.
+    // The user folder is the app's own folder on the shared storage
+    // (`Android/data/dev.apikun.mangostudio/files/user`), the way FL Studio Mobile keeps its
+    // files in its own folder: the app reads and writes there with no storage permission at
+    // all, and a file manager reaches it — so the samples and .flp files dropped there show up
+    // without the All-files-access grant, whose per-app page some devices (Xiaomi's HyperOS)
+    // cannot open. Before v0.13.5 it was the install's private folder, which a file manager
+    // cannot reach at all. Set before anything reads a path (the first read is `App::new`'s
+    // settings, in `run_from`); the public folder below takes the user over when its grant is
+    // on, and the private folder stays the fallback when the shared storage is not there.
     let internal_user = app.internal_data_path().filter(|p| p.is_absolute()).map(|data| {
         let dir = data.join("user");
         let _ = std::fs::create_dir_all(&dir);
-        // Edition 2024: setting the environment is unsafe (threads may be reading it; none started yet).
-        unsafe { std::env::set_var("OPENSTUDIO_USER_DIR", &dir) };
         // Cursor themes and other HOME readers look in the app's folder; whatever they miss is skipped.
         unsafe { std::env::set_var("HOME", &data) };
         dir
     });
+    let external_user = app.external_data_path().filter(|p| p.is_absolute()).map(|data| {
+        let dir = data.join("user");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    });
+    let home = external_user.clone().or(internal_user.clone());
+    if let Some(dir) = &home {
+        // Edition 2024: setting the environment is unsafe (threads may be reading it; none started yet).
+        unsafe { std::env::set_var("OPENSTUDIO_USER_DIR", dir) };
+    }
     // A crash's log is also written here (`crash_log` reads it), because the private folder is reachable only over
     // adb; a file manager opens the external one, so the launch crash is readable on the device itself. When the
     // public folder works, the logs move into it (`Logs` there) and this stays the fallback.
@@ -51,14 +65,19 @@ pub fn run(app: AndroidApp) {
     if let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) {
         let _ = JAVA_VM.set(vm);
     }
+    // The files saved in the private folder move once to the new one, so the projects and
+    // samples from before the update are not lost; the private copy stays as the fallback.
+    if let (Some(internal), Some(external)) = (&internal_user, &external_user) {
+        migrate(internal, external, ".migrated-to-external");
+    }
     // The user folder wants to be in the public Documents (`Documents/Mango Studio`): a file
     // manager reaches it on every device, where the install's private /data folder many devices
     // hide does not — the project saves, the samples and the logs all land somewhere the user can
     // open. It needs the All-files-access grant (Android 11+; `MainActivity` asks for it once per
-    // install), and until that is on the app keeps the private folder, which works but stays hidden.
+    // install), and until that is on the app keeps the folder above, which works and stays reachable.
     if let Some(public) = public_dir() {
-        if let Some(internal) = &internal_user {
-            migrate(internal, &public);
+        if let Some(home) = &home {
+            migrate(home, &public, ".migrated-external-to-documents");
         }
         unsafe { std::env::set_var("OPENSTUDIO_USER_DIR", &public) };
         let logs = public.join("Logs");
@@ -217,17 +236,20 @@ fn public_dir() -> Option<std::path::PathBuf> {
     ok.then_some(dir)
 }
 
-/// The one-time move of the user's files to the public folder: everything the private folder holds
-/// that `Documents/Mango Studio` does not yet is copied (projects, settings, the kit's samples), a
-/// marker keeps it from ever running twice — deletions in Documents afterwards stay deleted — and
-/// the private copy stays as the fallback the app runs on when the grant is off again.
+/// The one-time move of the user's files to a new folder: everything the old folder holds
+/// that the new one does not yet is copied (projects, settings, the kit's samples), a marker
+/// keeps it from ever running twice — deletions in the new folder afterwards stay deleted —
+/// and the old copy stays as the fallback the app runs on when the new folder is not there.
+/// The marker's name is the move's own: a marker file copied along with the files can never
+/// make a later move skip (the private folder's `.migrated-to-documents` from before v0.13.5
+/// rides along into the external folder, so the move to Documents takes a name of its own).
 #[cfg(target_os = "android")]
-fn migrate(internal: &std::path::Path, public: &std::path::Path) {
-    let marker = internal.join(".migrated-to-documents");
+fn migrate(from: &std::path::Path, to: &std::path::Path, marker: &str) {
+    let marker = from.join(marker);
     if marker.exists() {
         return;
     }
-    copy_missing(internal, public);
+    copy_missing(from, to);
     let _ = std::fs::write(&marker, b"");
 }
 
