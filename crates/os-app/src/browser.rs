@@ -411,12 +411,6 @@ impl App {
         self.invalidate();
     }
 
-    /// The browser list's viewport, outset a little: a one-finger drag that stays inside it scrolls the list;
-    /// one that leaves it was a drag after all (its target, the playlist or the rack, sits outside the browser).
-    pub(crate) fn browser_list_rect(s: &crate::app::State) -> Rect {
-        Rect::new(0.0, view::list_top(s), crate::views::browser_w(s), view::list_h(s)).outset(24.0)
-    }
-
     /// Mouse moved while an item is pressed: start the drag, move the label.
     pub(crate) fn browser_drag_move(&mut self, label: String, m0: (f32, f32), started: bool, item: Item) {
         let (x, y) = self.mouse;
@@ -459,6 +453,12 @@ impl App {
             self.damage_rect(r.outset(1.0));
         }
     }
+}
+
+/// The browser list's viewport, outset a little: a one-finger drag that stays inside it scrolls the list;
+/// one that leaves it was a drag after all (its target, the playlist or the rack, sits outside the browser).
+pub(crate) fn browser_list_rect(s: &crate::app::State) -> Rect {
+    Rect::new(0.0, view::list_top(s), crate::views::browser_w(s), view::list_h(s)).outset(24.0)
 }
 
 /// The drop-zone ghost's rect over the playlist's grid, when the drag at (x, y) would land one (issue #4): None off
