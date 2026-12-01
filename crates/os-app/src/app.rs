@@ -9799,6 +9799,8 @@ impl App {
             (0 | TOOLS_MENU, i) if item_at(menu, i).is_some_and(|it| it.label == DELETE_UNUSED_LABEL) => self.delete_unused_ask(),
             (0, FILE_SAVE_VERSION) => self.save_new_version(),
             (0, FILE_EXIT) => self.want_close = true,
+            #[cfg(target_os = "android")]
+            (0, FILE_ALL_FILES) => self.allow_all_files(),
             (VIEW, i) if item_at(menu, i).is_some_and(|it| it.label == "Project picker") => {
                 let at = self.mouse;
                 self.open_project_picker(at);
@@ -9852,6 +9854,20 @@ impl App {
                 self.state.message = Some(format!("{label}: not available yet"));
             }
         }
+    }
+
+    /// FILE ▸ Allow access to all files... (Android): opens the system's All-files-access page for
+    /// this app again, with a hint of what to do there — the grant only takes effect after Mango is
+    /// restarted (the user folder moves to Documents/Mango Studio at the next launch).
+    #[cfg(target_os = "android")]
+    fn allow_all_files(&mut self) {
+        if crate::mobile::all_files_granted() {
+            self.state.message = Some("All-files access is already on: Mango saves in Documents/Mango Studio".into());
+        } else {
+            crate::mobile::open_all_files_access();
+            self.state.message = Some("All-files access: turn the switch on for Mango Studio, then force-stop Mango and open it again".into());
+        }
+        self.invalidate();
     }
 
     /// Submenus open on hover, as FL Studio's do: a ▸ entry of the open dropdown or of a popup opens its submenu, and

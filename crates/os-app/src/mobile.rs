@@ -98,6 +98,43 @@ pub fn finish_activity() {
     }
 }
 
+/// The All-files-access grant: `Environment.isExternalStorageManager`. False where the VM is not
+/// there, or the call fails (below Android 11 the method does not exist, and the settings page
+/// does not exist either).
+pub fn all_files_granted() -> bool {
+    let Some(vm) = JAVA_VM.get() else { return false };
+    let Ok(mut env) = vm.attach_current_thread() else { return false };
+    // The grant is `Environment.isExternalStorageManager`; the method does not exist before
+    // Android 11, and its exception (like any other) says stay private.
+    let granted = env
+        .call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])
+        .ok()
+        .and_then(|v| v.z().ok());
+    if env.exception_check().unwrap_or(true) {
+        let _ = env.exception_clear();
+        return false;
+    }
+    granted == Some(true)
+}
+
+/// Opens the system's All-files-access page for this app again, on the user's ask (FILE ▸ Allow
+/// access to all files...): `MainActivity` asks once per install, and on some devices the page
+/// cannot be reached again from the system settings — so the app itself must be able to open it.
+/// The JNI call comes back quietly when the VM or the activity is not there (nothing opens), and a
+/// pending exception is cleared, as `finish_activity` does.
+pub fn open_all_files_access() {
+    let Some(vm) = JAVA_VM.get() else { return };
+    let Some(&activity) = ACTIVITY.get() else { return };
+    let Ok(mut env) = vm.attach_current_thread() else { return };
+    // SAFETY: the reference is android-activity's live global one (it says never to delete it;
+    // `from_raw` borrows it without owning, and the `JObject` frees no reference when dropped).
+    let activity = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    let opened = env.call_method(activity, "openAllFilesAccess", "()V", &[]);
+    if opened.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
 /// Copies the starter kit's WAVs out of the APK's assets into `dir` (the user folder's
 /// `Sounds/Mango Kit`), keeping the ones already there: a reinstall's fresh user folder gets the
 /// kit, an update's does not (its files, if the user changed them, stay). The names the starter

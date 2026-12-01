@@ -85,6 +85,14 @@ pub const FILE_EXPORT_MIDI: usize = 14;
 /// FILE > Export zipped project...: the project and its samples in one .zip (`crate::zipped`).
 pub const EXPORT_ZIP_LABEL: &str = "Export zipped project...";
 pub const FILE_EXIT: usize = 19;
+/// FILE > Allow access to all files... (Android only): opens the system's All-files-access page
+/// for this app again — `MainActivity` asks once per install, and on some devices the page cannot
+/// be reached again from the system settings.
+#[cfg(target_os = "android")]
+pub const ALL_FILES_LABEL: &str = "Allow access to all files...";
+/// FILE > Allow access to all files... (Android only): its flat index (the last row of FILE).
+#[cfg(target_os = "android")]
+pub const FILE_ALL_FILES: usize = 21;
 /// OPTIONS > Theme settings (flat index: header counts).
 #[cfg(test)]
 pub const OPT_THEME: usize = 6;
@@ -160,6 +168,10 @@ const FILE: &[Item] = &[
     it("Revert to last backup", "").on(),
     SEP,
     it("Exit", "").on(),
+    #[cfg(target_os = "android")]
+    SEP,
+    #[cfg(target_os = "android")]
+    it(ALL_FILES_LABEL, "").on(),
 ];
 
 /// The project's undo history (spec: ui/settings-choices.md "Undo history: the four checks (2026-10-16)"): the first

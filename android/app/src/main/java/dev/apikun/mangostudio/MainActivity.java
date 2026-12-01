@@ -79,6 +79,26 @@ public class MainActivity extends NativeActivity {
         if (asked.exists()) {
             return;
         }
+        openAllFilesAccess();
+        try {
+            asked.createNewFile();
+        } catch (IOException ignored) {
+        }
+    }
+
+    /**
+     * Opens the All-files-access settings page for this app again, on the user's ask (a button in
+     * the app, FILE ▸ Allow access to all files...): the launch-time ask happens once per install,
+     * and on some devices the page cannot be reached again from the system settings — on Xiaomi's
+     * HyperOS, tapping the app in the All-files-access list opens its App info instead of the
+     * toggle — so the app itself must be able to open it. Nothing on a device that already granted
+     * it (or below Android 11). The grant only takes effect after the app is restarted: the user
+     * folder moves to Documents/Mango Studio at the next launch.
+     */
+    public void openAllFilesAccess() {
+        if (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()) {
+            return;
+        }
         try {
             Intent i =
                 new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -89,10 +109,6 @@ public class MainActivity extends NativeActivity {
                 startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
             } catch (Exception ignored) {
             }
-        }
-        try {
-            asked.createNewFile();
-        } catch (IOException ignored) {
         }
     }
 

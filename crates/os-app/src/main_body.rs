@@ -2011,6 +2011,11 @@ pub(crate) fn run_from(mut builder: winit::event_loop::EventLoopBuilder<()>, pat
         if let Some(Err(e)) = os_paths::user_dir().map(|r| crate::sample_pack::offer(&mut app.state, &r)) {
             eprintln!("[sample pack] the Mango Pack was not made: {e}");
         }
+        // The user's own folders: Sounds and Projects under the user folder, listed in the Browser
+        // so the samples and the .flp files dropped there show without adding them by hand.
+        if let Some(Err(e)) = os_paths::user_dir().map(|r| crate::user_folders::offer(&mut app.state, &r)) {
+            eprintln!("[user folders] the Sounds and Projects folders were not listed: {e}");
+        }
         app.startup_project();
         // Ask for data folder "On startup": the New project form over it (spec: ui/data-folder.md §7).
         app.startup_form();
