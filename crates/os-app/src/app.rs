@@ -7649,6 +7649,43 @@ impl App {
         }
     }
 
+    /// A two-finger pinch (Android, `crate::touch_mouse`): zoom the time axis of the playlist or
+    /// the piano roll around the fingers' midpoint, the way Ctrl+wheel zooms on the desktop —
+    /// the same factor, the same clamp, the same anchor under the midpoint. Anywhere else (the
+    /// Browser, the mixer, a dialog) a pinch does nothing. One-finger scrolling is untouched:
+    /// it never reaches here.
+    pub fn pinch_zoom(&mut self, factor: f32, x: f32, y: f32) {
+        if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 0.001 {
+            return;
+        }
+        self.mouse = (x, y);
+        let area = self.top_hit(x, y).map(|h| h.action.clone());
+        let pl_area = matches!(
+            area,
+            Some(Action::PlaylistArea | Action::PlRuler | Action::PlMarkers | Action::PlHeader(_) | Action::PlLed(_) | Action::PlTrackSize(_) | Action::PlGroupArrow(_))
+        );
+        if pl_area {
+            let gx = self.pl_grid.map_or(481.0, |g| g.x);
+            let bar = (self.state.playlist_scroll.0 + x - gx) / self.state.playlist_bar_w;
+            self.state.playlist_bar_w = (self.state.playlist_bar_w * factor).clamp(4.0, 600.0);
+            self.state.playlist_scroll.0 = (bar * self.state.playlist_bar_w - (x - gx)).max(0.0);
+            self.invalidate();
+            return;
+        }
+        let piano_area = matches!(
+            area,
+            Some(Action::PianoRuler | Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoKeys | Action::PianoVelocity)
+        );
+        if piano_area {
+            let Some(g) = self.piano_geom() else { return };
+            // The wheel zooms by 1.25 per notch; a pinch factor is that many notches.
+            let notches = factor.ln() / 1.25f32.ln();
+            piano::zoom_time(&mut self.state, &g, x, notches);
+            piano::clamp_scroll(&mut self.state, g.grid.h);
+            self.invalidate();
+        }
+    }
+
     /// The wheel over an open menu, as in FL (spec: ui/menus.md "The wheel in menus"): each notch lights the next row
     /// down (or up) that can be picked, skipping separators, headings and greyed-out rows, on into the next column and
     /// round from the last row to the first; the cursor moves to the row's middle. Returns whether a menu was open (it
@@ -13045,6 +13082,68 @@ mod tests {
         assert!((app.state.knob(id) - (v0 + id.notch() * 0.1)).abs() < 1e-6, "a tenth of a notch on the knob");
         app.wheel(0.0, 1.0, false, false);
         assert!((app.state.knob(id) - (v0 + id.notch() * 1.1)).abs() < 1e-6, "the plain wheel keeps its notch");
+    }
+
+    /// A two-finger pinch (Android): spreading zooms the playlist's time axis in around the
+    /// midpoint, pinching zooms it back out; the bar under the midpoint stays put, as with
+    /// Ctrl+wheel.
+    #[test]
+    fn pinch_zoom_zooms_the_playlist_around_the_midpoint() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::PlaylistArea);
+        let (x, y) = (r.cx(), r.cy());
+        let bar_w = app.state.playlist_bar_w;
+        let scroll = app.state.playlist_scroll.0;
+        let gx = app.pl_grid.map_or(481.0, |g| g.x);
+        let bar = (scroll + x - gx) / bar_w;
+        app.pinch_zoom(2.0, x, y);
+        assert!((app.state.playlist_bar_w - (bar_w * 2.0).clamp(4.0, 600.0)).abs() < 0.01, "twice as wide");
+        assert!((app.state.playlist_scroll.0 - (bar * app.state.playlist_bar_w - (x - gx)).max(0.0)).abs() < 0.01, "the bar under the midpoint stays put");
+        app.pinch_zoom(0.5, x, y);
+        assert!((app.state.playlist_bar_w - bar_w).abs() < 0.01, "and back out to where it was");
+        assert!((app.state.playlist_scroll.0 - scroll).abs() < 0.01);
+        app.pinch_zoom(1.0, x, y);
+        assert!((app.state.playlist_bar_w - bar_w).abs() < 0.01, "a factor of one is no zoom");
+        app.pinch_zoom(f32::NAN, x, y);
+        assert!((app.state.playlist_bar_w - bar_w).abs() < 0.01, "a bad factor is no zoom");
+    }
+
+    /// A two-finger pinch over the piano roll zooms its time axis by the same 1.25-per-notch
+    /// step as the wheel, around the midpoint.
+    #[test]
+    fn pinch_zoom_zooms_the_piano_roll() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::PianoRoll];
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::PianoGrid);
+        let (x, y) = (r.cx(), r.cy());
+        let ppt = app.state.piano.px_per_beat;
+        app.pinch_zoom(1.25, x, y);
+        assert!((app.state.piano.px_per_beat - (ppt * 1.25).clamp(6.0, 1600.0)).abs() < 0.01, "one notch in");
+        app.pinch_zoom(0.8, x, y);
+        assert!((app.state.piano.px_per_beat - ppt).abs() < 0.01, "and back out");
+    }
+
+    /// A pinch over the Browser zooms nothing: it is not a timeline.
+    #[test]
+    fn pinch_zoom_elsewhere_does_nothing() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::Browser];
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::BrowserList);
+        let bar_w = app.state.playlist_bar_w;
+        let ppt = app.state.piano.px_per_beat;
+        app.pinch_zoom(2.0, r.cx(), r.cy());
+        assert_eq!(app.state.playlist_bar_w, bar_w);
+        assert_eq!(app.state.piano.px_per_beat, ppt);
     }
 
     /// The docked effect window (issue #117): `toggle_fx_window` shows a mixer slot's settings in the plugin

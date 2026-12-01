@@ -834,6 +834,14 @@ impl ApplicationHandler for Shell {
             for e in events {
                 self.window_event(el, _id, e);
             }
+            // A two-finger pinch zooms the playlist / piano roll around the fingers' midpoint
+            // (physical px, like the touch locations — converted here, as the mouse is).
+            if let Some(p) = self.touch.take_pinch() {
+                let (x, y) = self.to_app(&window, p.x, p.y);
+                self.app.pinch_zoom(p.factor, x, y);
+                self.pending = true;
+                window.request_redraw();
+            }
             return;
         }
         match event {

@@ -157,7 +157,10 @@ mod yabridge;
 mod win_clamp;
 #[cfg(target_os = "android")]
 mod midi_shim;
-#[cfg(target_os = "android")]
+/// The touch state machine compiles on every platform under `test`, so its unit tests run in
+/// the Linux suite too; the shell only feeds it touches on Android. It only uses winit's
+/// cross-platform touch types.
+#[cfg(any(target_os = "android", test))]
 mod touch_mouse;
 #[cfg(windows)]
 mod file_assoc;
