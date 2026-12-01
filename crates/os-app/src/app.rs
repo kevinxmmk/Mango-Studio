@@ -1329,6 +1329,10 @@ pub struct App {
     raise_at: Option<(f32, f32)>,
     /// A toolbar button right-pressed and not released yet: (its hit, what the release over it runs).
     pub(crate) armed_right: Option<(Action, Action)>,
+    /// The next right press is a touch long-press, not a mouse right-click (set by the touch layer when it
+    /// synthesizes the hold's right-click; read and cleared by `mouse_down_right`). The piano roll's menus
+    /// open on it; a mouse right-click keeps the tool's own behaviour (spec: ui/piano-roll.md §9).
+    pub touch_right: bool,
     hover_rect: Option<Rect>,
     damage: Damage,
     /// Typing keyboard (spec: ui/typing-keyboard.md): keys held now as (physical key, rack row,
@@ -1617,6 +1621,7 @@ impl App {
             armed: None,
             raise_at: None,
             armed_right: None,
+            touch_right: false,
             hover_rect: None,
             damage: Damage::Full,
             typing_held: Vec::new(),
@@ -6943,6 +6948,9 @@ impl App {
     /// Right button: delete notes in the piano roll (spec: ui/piano-roll.md §8); right-drag on
     /// a scroll bar scrolls.
     pub fn mouse_down_right(&mut self) {
+        // A touch long-press synthesizes this right press: read and clear the flag first, so a
+        // plain mouse right-click never inherits it.
+        let touch_right = std::mem::take(&mut self.touch_right);
         self.close_song_info();
         if crate::typein::is_open(&self.state) || crate::remote::is_open(&self.state) || self.modal_open() {
             return;
@@ -7049,9 +7057,12 @@ impl App {
                     return;
                 }
             }
-            // The piano roll's grid (long-press on touch): the selection's clipboard menu, pasted at the
-            // long-pressed tick. A note joins the selection first, so Copy takes it.
-            Some(Action::PianoNote(i)) => {
+            // The piano roll's grid, on a touch long-press only: the selection's clipboard menu, pasted at the
+            // long-pressed tick. A note joins the selection first, so Copy takes it. A mouse right-click keeps
+            // the tool's own behaviour (erase in Draw, same-as-left in Select — spec: ui/piano-roll.md §9),
+            // and empty grid opens the menu only in Select: in Draw/Paint the finger's press already drew a
+            // note there, which the right-click's erase takes back.
+            Some(Action::PianoNote(i)) if touch_right => {
                 let ch = crate::piano::channel(&self.state);
                 if !self.state.piano.selection(self.state.pattern, ch).contains(i) {
                     if let Some(ch) = ch {
@@ -7062,7 +7073,7 @@ impl App {
                 self.state.playlist.popup = Some(crate::piano_tools::grid_menu(&self.state, tick, x, y));
                 return self.invalidate();
             }
-            Some(Action::PianoGrid) => {
+            Some(Action::PianoGrid) if touch_right && matches!(self.state.piano.tool, Tool::Select) => {
                 let tick = self.piano_geom().map_or(0, |g| crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt));
                 self.state.playlist.popup = Some(crate::piano_tools::grid_menu(&self.state, tick, x, y));
                 return self.invalidate();
@@ -18275,6 +18286,70 @@ mod tests {
         assert!(!sel.is_empty() && sel.iter().all(|&i| notes[i].position < 96));
         app.key(&Key::Character("a".into()), true, false);
         assert_eq!(app.state.piano.range, Some((0, piano::pattern_end(&app.state))), "Ctrl+A: the whole pattern");
+    }
+
+    /// A touch long-press (not a mouse right-click) opens the piano roll's clipboard menu: on a note the note joins
+    /// the selection first, on empty grid in Select it pastes at the pressed tick; a mouse right-click keeps the
+    /// tool's own behaviour (spec: ui/piano-roll.md §9) and opens no menu.
+    #[test]
+    fn touch_long_press_opens_the_piano_grid_menu() {
+        use winit::keyboard::Key;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state);
+        let mine = |app: &App| -> Vec<Note> { piano::notes(&app.state).iter().filter(|n| Some(n.channel) == ch).copied().collect() };
+        let g = app.piano_geom().unwrap();
+        let row = |k: i32| g.y_of(k) + 8.0;
+        let click = |app: &mut App, c: &mut Canvas, x: f32, y: f32| {
+            app.mouse_move(x, y);
+            app.mouse_down();
+            app.mouse_up();
+            frame(app, c, None);
+        };
+        // Draw a note on C5 at tick 0 (Draw is the default tool).
+        click(&mut app, &mut c, g.x_of(0.0) + 2.0, row(60));
+        assert_eq!(mine(&app).len(), 1);
+
+        // A plain mouse right-click on the note erases it and opens no menu.
+        app.mouse_move(g.x_of(10.0), row(60));
+        app.mouse_down_right();
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert!(app.state.playlist.popup.is_none(), "mouse right-click opens no piano menu");
+        assert!(mine(&app).is_empty(), "mouse right-click erases");
+        // Put the note back, then switch to Select.
+        click(&mut app, &mut c, g.x_of(0.0) + 2.0, row(60));
+        app.key(&Key::Character("e".into()), false, false);
+        assert_eq!(app.state.piano.tool, Tool::Select);
+
+        // A touch long-press on the note opens the grid menu and selects the note first.
+        app.touch_right = true;
+        app.mouse_move(g.x_of(10.0), row(60));
+        app.mouse_down_right();
+        app.mouse_up();
+        let popup = app.state.playlist.popup.clone().expect("long-press opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(app.state.piano.selection(app.state.pattern, ch).len(), 1, "note selected first");
+        app.state.playlist.popup = None;
+
+        // A touch long-press on empty grid in Select opens the menu at that tick; Paste is off until copied.
+        app.touch_right = true;
+        app.mouse_move(g.x_of(200.0), row(60));
+        app.mouse_down_right();
+        app.mouse_up();
+        let popup = app.state.playlist.popup.clone().expect("long-press on empty grid opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Paste"), "menu has Paste");
+        assert!(!popup.items.iter().find(|i| i.label == "Paste").unwrap().enabled, "nothing copied yet");
+        app.state.playlist.popup = None;
+
+        // A mouse right-click on empty grid in Select opens no menu (it starts a marquee like the left button).
+        app.mouse_move(g.x_of(200.0), row(60));
+        app.mouse_down_right();
+        app.mouse_up();
+        assert!(app.state.playlist.popup.is_none(), "mouse right-click on empty grid opens no menu");
     }
 
     /// Ctrl+B with a time selection (spec: ui/piano-roll.md §9, §10): the copies move by the range's length, keeping

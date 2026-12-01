@@ -28,11 +28,15 @@ pub struct TouchMouse {
     down: Option<(f64, f64)>,
     /// When the press came down.
     at: Option<Instant>,
+    /// The last batch synthesized a right-click for a held-still finger: the app's `mouse_down_right`
+    /// reads it as "this right press is a touch long-press". Cleared on the next touch event.
+    pub long_press: bool,
 }
 
 impl TouchMouse {
     /// The mouse events a touch stands for, in order.
     pub fn event(&mut self, t: Touch) -> Vec<WindowEvent> {
+        self.long_press = false;
         let at = winit::dpi::PhysicalPosition::new(t.location.x, t.location.y);
         let move_to = WindowEvent::CursorMoved { device_id: t.device_id, position: at };
         match t.phase {
@@ -63,6 +67,7 @@ impl TouchMouse {
                 self.at = None;
                 let mut v = vec![WindowEvent::MouseInput { device_id: t.device_id, state: ElementState::Released, button: MouseButton::Left }];
                 if long {
+                    self.long_press = true;
                     let press_right = WindowEvent::MouseInput { device_id: t.device_id, state: ElementState::Pressed, button: MouseButton::Right };
                     let release_right = WindowEvent::MouseInput { device_id: t.device_id, state: ElementState::Released, button: MouseButton::Right };
                     v.extend([press_right, release_right]);

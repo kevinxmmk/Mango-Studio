@@ -825,7 +825,13 @@ impl ApplicationHandler for Shell {
         // handler, so every piece of mouse logic is the desktop one.
         #[cfg(target_os = "android")]
         if let WindowEvent::Touch(t) = event {
-            for e in self.touch.event(t) {
+            let events = self.touch.event(t);
+            // A held-still finger synthesized a right-click: mark the press as a touch long-press
+            // before feeding the batch, so the piano roll can tell it from a mouse right-click.
+            if self.touch.long_press {
+                self.app.touch_right = true;
+            }
+            for e in events {
                 self.window_event(el, _id, e);
             }
             return;
