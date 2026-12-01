@@ -989,8 +989,10 @@ pub enum Drag {
     BarRows { t: Scroll, last: (f32, f32), row: Option<f32> },
     /// A playlist drag (spec: ui/playlist.md).
     Pl(crate::playlist::PlDrag),
-    /// A browser item pressed (`started` once it moved far enough), spec: ui/browser.md §3.
-    Browser { item: views::browser::Item, label: String, m0: (f32, f32), started: bool },
+    /// A browser item pressed (`started` once it moved far enough), spec: ui/browser.md §3. `preselected`
+    /// says the row was already the browser's selection when the press began (Android tap-then-drag: a
+    /// drag from a selected row is a drag, a drag from any other row scrolls the list).
+    Browser { item: views::browser::Item, label: String, m0: (f32, f32), started: bool, preselected: bool },
     /// The rolling sampler's selection being drawn on the strip.
     RollSel,
     /// Channel rack (spec: ui/channel-rack.md): step painting along the start row (§9), slot range select (§8),
@@ -5705,7 +5707,7 @@ impl App {
         self.hold_moved(x, y);
         if let Some(d) = self.drag.clone() {
             match d {
-                Drag::Browser { item, label, m0, started } => self.browser_drag_move(label, m0, started, item),
+                Drag::Browser { item, label, m0, started, preselected } => self.browser_drag_move(label, m0, started, item, preselected),
                 Drag::RollSel { .. } => self.rolling_select_move(),
                 Drag::Pl(d) => {
                     if let Some(g) = self.pl_grid {
@@ -6029,8 +6031,8 @@ impl App {
                         // already started — the pointer is outside the browser, where the drag's target lives.
                         match item {
                             Some(item) => {
-                                self.drag = Some(Drag::Browser { item: item.clone(), label: label.clone(), m0, started: true });
-                                self.browser_drag_move(label, m0, true, item);
+                                self.drag = Some(Drag::Browser { item: item.clone(), label: label.clone(), m0, started: true, preselected: false });
+                                self.browser_drag_move(label, m0, true, item, false);
                             }
                             None => self.drag = None,
                         }
@@ -8694,7 +8696,7 @@ impl App {
                 };
                 if let Some(item) = item.filter(|_| !right) {
                     let label = pl::source_name(&self.state, src);
-                    self.drag = Some(Drag::Browser { item, label, m0: self.mouse, started: false });
+                    self.drag = Some(Drag::Browser { item, label, m0: self.mouse, started: false, preselected: false });
                 }
                 if right {
                     let (x, y) = self.mouse;
@@ -10437,7 +10439,7 @@ impl App {
         match self.transport.rolling().render_clip(a, b.saturating_sub(a) + 1, &path, trim, fade) {
             Ok(n) if n > 0 => {
                 let item = crate::views::browser::Item::Sample(path.to_string_lossy().to_string());
-                self.drag = Some(Drag::Browser { item, label: name.clone(), m0: self.mouse, started: false });
+                self.drag = Some(Drag::Browser { item, label: name.clone(), m0: self.mouse, started: false, preselected: false });
                 self.state.message = Some(format!("Recording {name}: drop it on a playlist track"));
             }
             Ok(_) => {
@@ -15908,6 +15910,88 @@ mod tests {
         assert!(app.state.browser_drag.is_some(), "drag label shown");
         assert_eq!(app.state.browser_scroll, 0.0, "list did not scroll");
         app.mouse_up();
+    }
+
+    /// Tap-then-drag (Android): a mostly vertical drag on a row already selected by an earlier tap starts
+    /// the drag instead of scrolling the list — the tap said which row, the drag says where it goes. The
+    /// pattern lands on the playlist exactly as a horizontal drag does.
+    #[test]
+    fn a_vertical_drag_on_a_selected_row_starts_the_drag() {
+        use crate::views::browser::{rows, Item};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.file = None;
+        app.state.path = None;
+        app.state.playlist.reset();
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        // Project tab: Current project opened with its patterns, as in `browser_tree_and_drag`.
+        let r0 = hit_rect(&app, &Action::BrowserTab(1));
+        click(&mut app, &mut c, r0);
+        let pi = rows(&app.state).iter().position(|r| r.item == Item::Pattern(1)).expect("pattern row");
+        let key = rows(&app.state)[pi].key.clone();
+        let n0 = crate::playlist::clips(&app.state).len();
+        // Tap the row: it is selected, the list does not scroll, nothing drops.
+        let src = hit_rect(&app, &Action::BrowserRow(pi));
+        app.mouse_move(src.cx(), src.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(app.state.browser_sel.as_deref(), Some(key.as_str()));
+        assert_eq!(app.state.browser_scroll, 0.0);
+        assert!(app.state.browser_drag.is_none());
+        // Press the same row again and drag straight up inside the list: the drag starts, the list
+        // stays put — a vertical drag from an unselected row would have scrolled instead.
+        let src = hit_rect(&app, &Action::BrowserRow(pi));
+        app.mouse_move(src.cx(), src.cy());
+        app.mouse_down();
+        app.mouse_move(src.cx(), src.cy() - 40.0);
+        assert!(matches!(app.drag, Some(Drag::Browser { .. })), "drag started, not a scroll");
+        assert!(app.state.browser_drag.is_some(), "drag label shown");
+        assert_eq!(app.state.browser_scroll, 0.0, "list did not scroll");
+        // Onto the playlist grid: the pattern clip lands there.
+        let grid = app.pl_grid().expect("grid");
+        app.mouse_move(grid.x + 100.0, grid.y + 10.0);
+        app.mouse_up();
+        assert!(app.state.browser_drag.is_none());
+        let clips = crate::playlist::clips(&app.state);
+        assert_eq!(clips.len(), n0 + 1);
+        assert_eq!(clips.last().unwrap().source, os_model::ClipSource::Pattern(1));
+    }
+
+    /// Tap-then-drag (Android) leaves rows that cannot be dropped alone: a vertical drag on a selected
+    /// folder row still scrolls the list — there is no drag to start, so the tap does not take the scroll away.
+    #[test]
+    fn a_vertical_drag_on_a_selected_folder_row_still_scrolls() {
+        use crate::views::browser::rows;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.file = None;
+        app.state.path = None;
+        app.state.playlist.reset();
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        let i = rows(&app.state).iter().position(|r| r.open.is_some()).expect("folder row");
+        let key = rows(&app.state)[i].key.clone();
+        // Tap the folder: it is selected (and opens or closes); the list does not scroll.
+        let src = hit_rect(&app, &Action::BrowserRow(i));
+        app.mouse_move(src.cx(), src.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(app.state.browser_sel.as_deref(), Some(key.as_str()));
+        assert_eq!(app.state.browser_scroll, 0.0);
+        // Press the same row again and drag down: still a scroll, no drag label.
+        frame(&mut app, &mut c, None);
+        let j = rows(&app.state).iter().position(|r| r.key == key).expect("folder row still there");
+        let src = hit_rect(&app, &Action::BrowserRow(j));
+        app.mouse_move(src.cx(), src.cy());
+        app.mouse_down();
+        app.mouse_move(src.cx(), src.cy() + 60.0);
+        assert!(matches!(app.drag, Some(Drag::BrowserScroll { .. })), "drag became a scroll");
+        assert!(app.state.browser_drag.is_none(), "no drag label");
+        app.mouse_up();
+        assert!(app.drag.is_none());
     }
 
     /// A vertical drag starting on a folder row scrolls too: folders cannot be dropped, but the press still

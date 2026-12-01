@@ -66,6 +66,9 @@ impl App {
             }
             Action::BrowserRow(i) => {
                 let Some(row) = view::rows(s).into_iter().nth(i) else { return true };
+                // Tap-then-drag (Android): whether this row was already the selection when the press
+                // began — read before `select` below re-selects it (`browser_drag_move`).
+                let preselected = s.browser_sel.as_ref() == Some(&row.key);
                 let project = project_path(&row.item);
                 let now = std::time::Instant::now();
                 let double = project.as_ref().is_some_and(|path| {
@@ -123,7 +126,7 @@ impl App {
                 // Every row arms the drag: a mostly vertical move becomes a scroll of the list
                 // (`browser_drag_move`), a mostly horizontal one the drag — folders and other rows
                 // that cannot be dropped never start one, and a tap stays a tap.
-                self.drag = Some(Drag::Browser { item: row.item, label: row.label, m0: self.mouse, started: false });
+                self.drag = Some(Drag::Browser { item: row.item, label: row.label, m0: self.mouse, started: false, preselected });
             }
             _ => return false,
         }
@@ -411,8 +414,9 @@ impl App {
         self.invalidate();
     }
 
-    /// Mouse moved while an item is pressed: start the drag, move the label.
-    pub(crate) fn browser_drag_move(&mut self, label: String, m0: (f32, f32), started: bool, item: Item) {
+    /// Mouse moved while an item is pressed: start the drag, move the label. `preselected` says the row was
+    /// already the browser's selection when the press began (Android tap-then-drag).
+    pub(crate) fn browser_drag_move(&mut self, label: String, m0: (f32, f32), started: bool, item: Item, preselected: bool) {
         let (x, y) = self.mouse;
         if !started {
             let dx = x - m0.0;
@@ -425,13 +429,15 @@ impl App {
             // scrolled any other way — but only while the finger stays inside the list: a drag to the playlist
             // or the rack leaves the browser, often on a diagonal steeper than 45°, and must not be swallowed
             // as a scroll. A mostly horizontal drag starts the drag as before; a row that cannot be dropped
-            // never starts one.
-            if dy.abs() > dx.abs() && browser_list_rect(&self.state).contains(x, y) {
+            // never starts one. Tap-then-drag: a vertical drag from a row already selected by an earlier tap
+            // is a drag, not a scroll — the tap said which row, the drag says where it goes; a selected row
+            // that cannot be dropped still scrolls, since there is no drag to start.
+            if dy.abs() > dx.abs() && browser_list_rect(&self.state).contains(x, y) && !(preselected && droppable(&item)) {
                 self.drag = Some(Drag::BrowserScroll { y0: m0.1, scroll0: self.state.browser_scroll, item: Some(item.clone()), label: label.clone(), m0 });
                 self.browser_scroll_drag(m0.1, self.state.browser_scroll);
                 return;
             }
-            if matches!(item, Item::None | Item::File(_) | Item::History(_) | Item::FreesoundSearch | Item::Freesound(_)) {
+            if !droppable(&item) {
                 self.drag = None;
                 return;
             }
@@ -443,7 +449,7 @@ impl App {
         // The label too: redrawn where it was, or each old copy stays on screen as a trail.
         let old_ghost = self.state.browser_drag.as_ref().map(|d| view::ghost_rect(d.x, d.y));
         if !started {
-            self.drag = Some(Drag::Browser { item: item.clone(), label: label.clone(), m0, started: true });
+            self.drag = Some(Drag::Browser { item: item.clone(), label: label.clone(), m0, started: true, preselected });
         }
         self.state.browser_drag = Some(view::BrowserDrag { item: item.clone(), label, x, y, alt: self.alt });
         for r in old_zone.into_iter().chain(zone_rect(&self.state, grid, x, y)) {
@@ -453,6 +459,12 @@ impl App {
             self.damage_rect(r.outset(1.0));
         }
     }
+}
+
+/// Rows that can be dragged into the project (spec §3): folders (`Item::None`), non-audio files, history
+/// entries and the Freesound rows never start a drag — a vertical drag on one of those scrolls the list instead.
+fn droppable(item: &Item) -> bool {
+    !matches!(item, Item::None | Item::File(_) | Item::History(_) | Item::FreesoundSearch | Item::Freesound(_))
 }
 
 /// The browser list's viewport, outset a little: a one-finger drag that stays inside it scrolls the list;
