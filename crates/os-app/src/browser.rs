@@ -40,7 +40,10 @@ impl App {
                 s.browser_scroll = 0.0;
             }
             Action::BrowserReread => reread(s),
-            Action::BrowserList => {}
+            Action::BrowserList => {
+                // The list's background: a drag scrolls it, as a drag on a row does; a tap does nothing.
+                self.drag = Some(Drag::BrowserScroll { y0: self.mouse.1, scroll0: s.browser_scroll });
+            }
             Action::BrowserMenu => {
                 let (x, y) = view::menu_at(s);
                 let open = s.playlist.popup.as_ref().is_some_and(|p| p.x == x && p.y == y);
@@ -116,9 +119,10 @@ impl App {
                 }
                 let s = &mut self.state;
                 s.browser_scroll = s.browser_scroll.min(view::max_scroll(s));
-                if !matches!(row.item, Item::None | Item::File(_) | Item::History(_) | Item::FreesoundSearch | Item::Freesound(_)) {
-                    self.drag = Some(Drag::Browser { item: row.item, label: row.label, m0: self.mouse, started: false });
-                }
+                // Every row arms the drag: a mostly vertical move becomes a scroll of the list
+                // (`browser_drag_move`), a mostly horizontal one the drag — folders and other rows
+                // that cannot be dropped never start one, and a tap stays a tap.
+                self.drag = Some(Drag::Browser { item: row.item, label: row.label, m0: self.mouse, started: false });
             }
             _ => return false,
         }
@@ -398,11 +402,36 @@ impl App {
         self.invalidate();
     }
 
+    /// The browser's list follows a scroll drag (Android: one finger is the mouse, so a drag is the only
+    /// way to scroll a long list): `scroll0` where it was when the finger came down, `y0` where the finger was.
+    pub(crate) fn browser_scroll_drag(&mut self, y0: f32, scroll0: f32) {
+        let s = &mut self.state;
+        s.browser_scroll = (scroll0 - (self.mouse.1 - y0)).clamp(0.0, view::max_scroll(s));
+        self.invalidate();
+    }
+
     /// Mouse moved while an item is pressed: start the drag, move the label.
     pub(crate) fn browser_drag_move(&mut self, label: String, m0: (f32, f32), started: bool, item: Item) {
         let (x, y) = self.mouse;
-        if !started && (x - m0.0).hypot(y - m0.1) < DRAG_START {
-            return;
+        if !started {
+            let dx = x - m0.0;
+            let dy = y - m0.1;
+            if dx.hypot(dy) < DRAG_START {
+                return;
+            }
+            // A mostly vertical drag scrolls the list instead of starting a drag: on touch one finger is the
+            // mouse, so there is no wheel to scroll with, and a long list (the plugin database) cannot be
+            // scrolled any other way. A mostly horizontal drag starts the drag as before; a row that cannot be
+            // dropped never starts one.
+            if dy.abs() > dx.abs() {
+                self.drag = Some(Drag::BrowserScroll { y0: m0.1, scroll0: self.state.browser_scroll });
+                self.browser_scroll_drag(m0.1, self.state.browser_scroll);
+                return;
+            }
+            if matches!(item, Item::None | Item::File(_) | Item::History(_) | Item::FreesoundSearch | Item::Freesound(_)) {
+                self.drag = None;
+                return;
+            }
         }
         // The playlist's drop-zone ghost (issue #4): damaged where it was (the drag's last place) and where it goes,
         // so the moving preview leaves no trail.
