@@ -4515,11 +4515,14 @@ impl App {
         // A first start: the windows are laid out on the workspace the screen gives, as FL lays them out, again when
         // the screen grows or shrinks before any window is placed by hand. A narrow screen whose saved layout left
         // the Playlist adrift gets the phone layout instead (`layout::phone`): the Playlist back in the centre.
+        // Only on the first paint: a window dragged off in-session keeps its part when the workspace shrinks
+        // (`win_clamp`), and the repair is for the saved layout, not for a drag.
         if self.state.fl_screen != self.state.screen {
+            let first = self.state.fl_screen == (0.0, 0.0);
             self.state.fl_screen = self.state.screen;
             if self.state.fl_layout {
                 crate::layout::fl_default(&mut self.state);
-            } else if crate::layout::narrow(&self.state) && crate::layout::playlist_adrift(&self.state) {
+            } else if first && crate::layout::narrow(&self.state) && crate::layout::playlist_adrift(&self.state) {
                 crate::layout::phone(&mut self.state);
             }
             if damage.is_some() {
@@ -13335,6 +13338,27 @@ mod tests {
         click(&mut app, &mut c, r);
         assert!(app.state.show_browser, "shown again");
         assert_eq!(app.state.win_rect(Win::Playlist), before, "back as it was");
+    }
+
+    /// A saved layout that left the Playlist adrift on a narrow screen is repaired on the first paint: the Playlist
+    /// back in the centre. A later resize does not repair again: a window dragged off in-session keeps its part.
+    #[test]
+    fn a_saved_adrift_playlist_is_repaired_on_the_first_paint() {
+        let Ok(mut c) = Canvas::new(873, 393, 1.0) else { return };
+        let mut app = App::new(None);
+        // A saved layout: the Playlist dragged off, only its title bar's strip left at the bottom edge
+        // (the phone workspace's bottom is the screen's bottom, 393).
+        app.state.wins[0].maxed = false;
+        app.state.wins[0].rect = Rect::new(209.0, 378.0, 600.0, 300.0);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.wins[0].maxed, "repaired: maximized");
+        assert_eq!(app.state.win_rect(Win::Playlist), app.state.work_rect(), "back in the centre");
+        // A later resize on another narrow screen does not repair again.
+        app.state.wins[0].maxed = false;
+        app.state.wins[0].rect = Rect::new(209.0, 378.0, 600.0, 300.0);
+        let Ok(mut small) = Canvas::new(800, 400, 1.0) else { return };
+        frame(&mut app, &mut small, None);
+        assert!(!app.state.wins[0].maxed, "left alone after the first paint");
     }
 
     /// A damage-region repaint must give the pixels of a full repaint (anti-aliased edges cut by
