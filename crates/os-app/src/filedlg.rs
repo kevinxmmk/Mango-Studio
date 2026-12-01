@@ -196,13 +196,14 @@ impl FileDlg {
     }
 
     /// Ready to show: adds "All files", picks the start folder (the caller's, else the last one used for this purpose,
-    /// else the home folder) and lists it.
+    /// else the app's data folder on the shared storage, else the home folder) and lists it.
     pub fn opened(mut self) -> FileDlg {
         if self.mode != Mode::Folder && !self.filters.is_empty() {
             self.filters.push(Filter::new("All files", &[]));
         }
         let last = LAST.lock().ok().and_then(|l| l.iter().find(|(p, _)| *p == self.purpose).map(|(_, d)| d.clone())).filter(|d| d.is_dir());
-        let dir = self.start.clone().or(last).or_else(home).unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }));
+        let dir = pick_dir(self.start.clone(), last, data_dir(), home(), private_dir())
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }));
         self.places = places(self.start.as_deref());
         self.show(dir);
         self
@@ -614,6 +615,29 @@ pub fn home() -> Option<PathBuf> {
     Some(PathBuf::from(v)).filter(|p| p.is_dir())
 }
 
+/// The app's data folder on the shared storage (`OPENSTUDIO_DATA_DIR`, set by `mobile` on
+/// Android to the app's own folder there; never set on desktop, so the chain skips it).
+fn data_dir() -> Option<PathBuf> {
+    let v = std::env::var_os("OPENSTUDIO_DATA_DIR")?;
+    Some(PathBuf::from(v)).filter(|p| p.is_dir())
+}
+
+/// The install's private folder: on Android HOME is that folder; on desktop there is none, so
+/// a remembered folder under $HOME (~/Documents, ~/Music) stays an ordinary choice.
+fn private_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "android") { home() } else { None }
+}
+
+/// The folder a file dialog opens in: the caller's folder, else the last folder used for this
+/// purpose, else the app's data folder on the shared storage, else the home folder. A last
+/// folder inside the install's private folder is dropped: on Android a visit there (before the
+/// data folder existed) would otherwise keep every dialog opening in a folder no file manager
+/// can reach.
+fn pick_dir(start: Option<PathBuf>, last: Option<PathBuf>, data: Option<PathBuf>, home: Option<PathBuf>, private: Option<PathBuf>) -> Option<PathBuf> {
+    let last = last.filter(|d| !private.as_ref().is_some_and(|p| d.starts_with(p)));
+    start.or(last).or(data).or(home)
+}
+
 /// The places column: the user's folders, the start folder, the drives / mounted volumes.
 fn places(start: Option<&Path>) -> Vec<Place> {
     let mut v = Vec::new();
@@ -786,6 +810,35 @@ mod tests {
         assert_eq!(f.accept(), Outcome::Stay);
         assert!(f.status_text().starts_with("No folder"), "{}", f.status_text());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dialog_start_folder_precedence() {
+        let base = tmp("pick");
+        let start = base.join("start");
+        let last = base.join("last");
+        let data = base.join("data");
+        let home = base.join("home");
+        let private = base.join("private");
+        for d in [&start, &last, &data, &home, &private] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let some = |p: &PathBuf| Some(p.clone());
+        // Each level wins over the ones below it.
+        assert_eq!(pick_dir(some(&start), some(&last), some(&data), some(&home), some(&private)), some(&start));
+        assert_eq!(pick_dir(None, some(&last), some(&data), some(&home), some(&private)), some(&last));
+        assert_eq!(pick_dir(None, None, some(&data), some(&home), some(&private)), some(&data));
+        assert_eq!(pick_dir(None, None, None, some(&home), some(&private)), some(&home));
+        assert_eq!(pick_dir(None, None, None, None, some(&private)), None);
+        // A last folder inside the private folder is dropped, so the data folder wins —
+        // the folder itself too.
+        assert_eq!(pick_dir(None, some(&private.join("Projects")), some(&data), some(&home), some(&private)), some(&data));
+        assert_eq!(pick_dir(None, some(&private), some(&data), some(&home), some(&private)), some(&data));
+        // With no private folder (desktop) a remembered folder under $HOME is kept.
+        assert_eq!(pick_dir(None, some(&home.join("Music")), some(&data), some(&home), None), some(&home.join("Music")));
+        // A caller's start folder is kept even inside the private folder (a project saved there).
+        assert_eq!(pick_dir(some(&private.join("Projects")), some(&last), some(&data), some(&home), some(&private)), some(&private.join("Projects")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

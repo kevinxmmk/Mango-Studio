@@ -48,6 +48,14 @@ pub fn run(app: AndroidApp) {
         let _ = std::fs::create_dir_all(&dir);
         dir
     });
+    // The file dialogs' fallback (`filedlg::opened`): the app's own folder on the shared
+    // storage, even when the All-files-access grant moves the user folder into Documents —
+    // the dialogs open here, the way FL Studio Mobile keeps everything in its own folder.
+    // Never set on desktop (this module is Android-only).
+    if let Some(dir) = &external_user {
+        // Edition 2024: setting the environment is unsafe (threads may be reading it; none started yet).
+        unsafe { std::env::set_var("OPENSTUDIO_DATA_DIR", dir) };
+    }
     let home = external_user.clone().or(internal_user.clone());
     if let Some(dir) = &home {
         // Edition 2024: setting the environment is unsafe (threads may be reading it; none started yet).
