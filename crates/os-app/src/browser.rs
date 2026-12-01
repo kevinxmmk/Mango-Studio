@@ -42,7 +42,8 @@ impl App {
             Action::BrowserReread => reread(s),
             Action::BrowserList => {
                 // The list's background: a drag scrolls it, as a drag on a row does; a tap does nothing.
-                self.drag = Some(Drag::BrowserScroll { y0: self.mouse.1, scroll0: s.browser_scroll });
+                // No row under the press, so a scroll that leaves the list just ends.
+                self.drag = Some(Drag::BrowserScroll { y0: self.mouse.1, scroll0: s.browser_scroll, item: None, label: String::new(), m0: self.mouse });
             }
             Action::BrowserMenu => {
                 let (x, y) = view::menu_at(s);
@@ -410,6 +411,12 @@ impl App {
         self.invalidate();
     }
 
+    /// The browser list's viewport, outset a little: a one-finger drag that stays inside it scrolls the list;
+    /// one that leaves it was a drag after all (its target, the playlist or the rack, sits outside the browser).
+    pub(crate) fn browser_list_rect(s: &crate::app::State) -> Rect {
+        Rect::new(0.0, view::list_top(s), crate::views::browser_w(s), view::list_h(s)).outset(24.0)
+    }
+
     /// Mouse moved while an item is pressed: start the drag, move the label.
     pub(crate) fn browser_drag_move(&mut self, label: String, m0: (f32, f32), started: bool, item: Item) {
         let (x, y) = self.mouse;
@@ -421,10 +428,12 @@ impl App {
             }
             // A mostly vertical drag scrolls the list instead of starting a drag: on touch one finger is the
             // mouse, so there is no wheel to scroll with, and a long list (the plugin database) cannot be
-            // scrolled any other way. A mostly horizontal drag starts the drag as before; a row that cannot be
-            // dropped never starts one.
-            if dy.abs() > dx.abs() {
-                self.drag = Some(Drag::BrowserScroll { y0: m0.1, scroll0: self.state.browser_scroll });
+            // scrolled any other way — but only while the finger stays inside the list: a drag to the playlist
+            // or the rack leaves the browser, often on a diagonal steeper than 45°, and must not be swallowed
+            // as a scroll. A mostly horizontal drag starts the drag as before; a row that cannot be dropped
+            // never starts one.
+            if dy.abs() > dx.abs() && browser_list_rect(&self.state).contains(x, y) {
+                self.drag = Some(Drag::BrowserScroll { y0: m0.1, scroll0: self.state.browser_scroll, item: Some(item.clone()), label: label.clone(), m0 });
                 self.browser_scroll_drag(m0.1, self.state.browser_scroll);
                 return;
             }

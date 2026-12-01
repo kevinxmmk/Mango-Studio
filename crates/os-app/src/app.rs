@@ -911,8 +911,10 @@ pub enum Drag {
     /// The docked effect window's parameter list scroll (Android, issue #117): the list follows the cursor.
     FxParams { y0: f32, scroll0: f32 },
     /// The browser's list scroll (Android): a mostly vertical drag on a row scrolls the list, the list following
-    /// the finger, as the effect window's parameter list does (`FxParams`).
-    BrowserScroll { y0: f32, scroll0: f32 },
+    /// the finger, as the effect window's parameter list does (`FxParams`). `item`/`label`/`m0` are the row the
+    /// press started on (None when the press was on the list's background): leaving the list turns the scroll
+    /// back into that row's drag, whose target is outside the browser.
+    BrowserScroll { y0: f32, scroll0: f32, item: Option<views::browser::Item>, label: String, m0: (f32, f32) },
     /// A press on a track's equaliser graph `g`: band `band` follows the cursor.
     EqGraph { track: u16, band: u8, g: Rect },
     /// The Limit dialog's keys held (either button): the key under the mouse becomes the green key; its name strip held:
@@ -6021,7 +6023,21 @@ impl App {
                     self.state.fx_param_scroll = (scroll0 - (y - y0)).clamp(0.0, max);
                     self.damage_rect(views::channel_win::rect(&self.state));
                 }
-                Drag::BrowserScroll { y0, scroll0 } => self.browser_scroll_drag(y0, scroll0),
+                Drag::BrowserScroll { y0, scroll0, item, label, m0 } => {
+                    if !crate::browser::browser_list_rect(&self.state).contains(x, y) {
+                        // The finger left the list: this was a drag after all. Resume it from the press,
+                        // already started — the pointer is outside the browser, where the drag's target lives.
+                        match item {
+                            Some(item) => {
+                                self.drag = Some(Drag::Browser { item: item.clone(), label: label.clone(), m0, started: true });
+                                self.browser_drag_move(label, m0, true, item);
+                            }
+                            None => self.drag = None,
+                        }
+                    } else {
+                        self.browser_scroll_drag(y0, scroll0);
+                    }
+                }
                 Drag::LimitKeys => {
                     let k = views::piano_dlg::kb_key(&self.state, x, y, false);
                     crate::piano_dlg::set_green(&mut self.state, k);
@@ -15818,11 +15834,14 @@ mod tests {
         let r0 = hit_rect(&app, &Action::BrowserTab(2));
         click(&mut app, &mut c, r0);
         assert!(crate::views::browser::max_scroll(&app.state) > 0.0, "list taller than its view");
-        let i = rows(&app.state).iter().position(|r| matches!(r.item, Item::Generator(_))).expect("generator row");
-        let src = hit_rect(&app, &Action::BrowserRow(i));
+        let gens: Vec<usize> = rows(&app.state).iter().enumerate().filter(|(_, r)| matches!(r.item, Item::Generator(_))).map(|(i, _)| i).collect();
+        let (i, j) = (gens[0], gens[1]);
+        let tap = hit_rect(&app, &Action::BrowserRow(i));
+        let src = hit_rect(&app, &Action::BrowserRow(j));
         let ch0 = app.state.project.channels.len();
-        // A tap selects and does not scroll.
-        app.mouse_move(src.cx(), src.cy());
+        // A tap selects and does not scroll — and a second press on the same row would be a double-click
+        // (it adds the plugin), so the drag below uses a different row.
+        app.mouse_move(tap.cx(), tap.cy());
         app.mouse_down();
         app.mouse_up();
         assert_eq!(app.state.browser_scroll, 0.0);
@@ -15837,10 +15856,13 @@ mod tests {
         app.mouse_up();
         assert!(app.drag.is_none());
         assert_eq!(app.state.project.channels.len(), ch0, "nothing dropped");
-        // Drag down from there: the list follows back.
-        app.mouse_move(src.cx(), src.cy());
+        // Drag down from there: the list follows back. A fresh frame, and a different row than the one
+        // just dragged — the same row pressed twice in a row is a double-click.
+        frame(&mut app, &mut c, None);
+        let back = hit_rect(&app, &Action::BrowserRow(gens[3]));
+        app.mouse_move(back.cx(), back.cy());
         app.mouse_down();
-        app.mouse_move(src.cx(), src.cy() + 40.0);
+        app.mouse_move(back.cx(), back.cy() + 40.0);
         assert_eq!(app.state.browser_scroll, 20.0);
         app.mouse_up();
     }
@@ -15873,9 +15895,37 @@ mod tests {
     }
 
     /// A vertical drag starting on a folder row scrolls too: folders cannot be dropped, but the press still
-    /// arms the drag, so the list scrolls from anywhere in it.
+    /// arms the drag, so the list scrolls from anywhere in it. (The plugin tab has no folder rows — its
+    /// categories are a separate column — so this uses the all tab, whose roots are folders; its list is
+    /// short, so only the scroll's start, not its amount, is asserted here.)
     #[test]
     fn a_vertical_drag_on_a_folder_row_scrolls_the_list() {
+        use crate::views::browser::rows;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.file = None;
+        app.state.path = None;
+        app.state.playlist.reset();
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        let i = rows(&app.state).iter().position(|r| r.open.is_some()).expect("folder row");
+        let src = hit_rect(&app, &Action::BrowserRow(i));
+        app.mouse_move(src.cx(), src.cy());
+        app.mouse_down();
+        app.mouse_move(src.cx(), src.cy() + 60.0);
+        assert!(matches!(app.drag, Some(Drag::BrowserScroll { .. })), "drag became a scroll");
+        assert!(app.state.browser_drag.is_none(), "no drag label");
+        app.mouse_up();
+        assert!(app.drag.is_none());
+    }
+
+    /// A diagonal drag out of the browser list is a drag, not a scroll: the playlist sits down-right of
+    /// the list, so dragging a plugin onto it is often steeper than 45° — swallowing it as a scroll would
+    /// make the plugin undroppable (the `browser_tree_and_drag` regression). Even a scroll that started
+    /// inside the list turns back into the drag once the finger leaves it.
+    #[test]
+    fn a_diagonal_drag_out_of_the_browser_list_starts_the_drag() {
         use crate::views::browser::{rows, Item};
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
@@ -15889,15 +15939,31 @@ mod tests {
         app.state.plugdb.rebuild(&app.plugins);
         let r0 = hit_rect(&app, &Action::BrowserTab(2));
         click(&mut app, &mut c, r0);
-        assert!(crate::views::browser::max_scroll(&app.state) > 0.0, "list taller than its view");
-        let i = rows(&app.state).iter().position(|r| r.item == Item::None && r.open.is_some()).expect("folder row");
-        let src = hit_rect(&app, &Action::BrowserRow(i));
+        let si = rows(&app.state).iter().position(|r| r.item == Item::Generator(0)).expect("sampler row");
+        // The sampler can sit below the fold, so scroll it in: it enters at the list's bottom edge.
+        let src = 'src: {
+            for _ in 0..24 {
+                if let Some(h) = app.hits.iter().rev().find(|h| h.action == Action::BrowserRow(si)) {
+                    break 'src h.rect;
+                }
+                app.state.browser_scroll = (app.state.browser_scroll + 200.0).min(crate::views::browser::max_scroll(&app.state));
+                frame(&mut app, &mut c, None);
+            }
+            panic!("the sampler row never came into view");
+        };
+        let grid = app.pl_grid().expect("grid");
+        let ch0 = app.state.project.channels.len();
         app.mouse_move(src.cx(), src.cy());
         app.mouse_down();
-        app.mouse_move(src.cx(), src.cy() - 60.0);
+        // Up inside the list first: a scroll, as before.
+        app.mouse_move(src.cx(), src.cy() - 30.0);
         assert!(matches!(app.drag, Some(Drag::BrowserScroll { .. })), "drag became a scroll");
-        assert!(app.state.browser_drag.is_none(), "no drag label");
+        // Then out to the playlist, down-right and steeper than 45°: the scroll turns back into the drag.
+        app.mouse_move(grid.x + 200.0, grid.y + 60.0);
+        assert!(app.state.browser_drag.is_some(), "drag label shown");
+        app.mouse_move(grid.x + 210.0, grid.y + 60.0);
         app.mouse_up();
+        assert_eq!(app.state.project.channels.len(), ch0 + 1, "plugin dropped on the playlist");
     }
 
     /// The playlist's drop-zone ghost during a browser drag (issue #4): a pattern dragged over the grid shows where
