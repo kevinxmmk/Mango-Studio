@@ -1986,6 +1986,19 @@ pub fn sampler_state(ch: &os_model::Channel) -> Vec<u8> {
     blob
 }
 
+/// Whether a nih-plug CLAP state blob carries its u64 little-endian length prefix, and the blob's JSON: the same
+/// length check as `os_plugkit::has_length_prefix` / `os_plugkit::state_json` (this crate does not depend on
+/// os-plugkit). The length is what tells, not the first byte: a JSON of 123, 379, ... bytes has a first length byte of
+/// `{` (0x7B), so reading "starts with `{`" as "bare JSON" misreads it and the state then parses as nothing.
+fn has_length_prefix(blob: &[u8]) -> bool {
+    blob.len() > 8 && u64::from_le_bytes(blob[..8].try_into().unwrap()) as usize == blob.len() - 8
+}
+
+/// A nih-plug CLAP state blob's JSON: the bytes after its u64 length prefix, or the blob itself when it is bare JSON.
+fn state_json(blob: &[u8]) -> &[u8] {
+    if has_length_prefix(blob) { &blob[8..] } else { blob }
+}
+
 /// Writes Lemon Sampler's settings from its saved `state` into its channel, the inverse of [`sampler_state`]: the five
 /// envelope records with their LFOs, the channel filter, the declick mode, the sampler flags, the sample's start,
 /// length, loop points, start offset, loop options and precomputed effects, and the root note page (spec:
@@ -1994,7 +2007,7 @@ pub fn sampler_state(ch: &os_model::Channel) -> Vec<u8> {
 /// happen (`params_tick`).
 pub fn store_sampler(ch: &mut os_model::Channel, state: &[u8]) {
     use lemon_sampler::params as sp;
-    let json = state.get(8..).filter(|_| state.len() > 8 && state[0] != b'{').unwrap_or(state);
+    let json = state_json(state);
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else { return };
     let Some(params) = v.get("params").and_then(|p| p.as_object()) else { return };
     let f = |id: &str| params.get(id)?.get("f32")?.as_f64().map(|x| x as f32);
@@ -2348,8 +2361,8 @@ pub fn stretch_param(name: &str, norm: f64, stretch: &mut [u32; 4]) -> bool {
 
 /// `blob` (a Lemon Sampler state) with parameters set to the given JSON values.
 pub(crate) fn with_params(blob: &[u8], set: &[(&str, serde_json::Value)]) -> Option<Vec<u8>> {
-    let prefixed = blob.len() > 8 && blob[0] != b'{';
-    let json = if prefixed { &blob[8..] } else { blob };
+    let prefixed = has_length_prefix(blob);
+    let json = state_json(blob);
     let mut v: serde_json::Value = serde_json::from_slice(json).ok()?;
     let params = v.get_mut("params")?.as_object_mut()?;
     for (k, val) in set {
@@ -2362,8 +2375,8 @@ pub(crate) fn with_params(blob: &[u8], set: &[(&str, serde_json::Value)]) -> Opt
 }
 
 pub(crate) fn with_sample_path(blob: &[u8], path: &str) -> Option<Vec<u8>> {
-    let prefixed = blob.len() > 8 && blob[0] != b'{';
-    let json = if prefixed { &blob[8..] } else { blob };
+    let prefixed = has_length_prefix(blob);
+    let json = state_json(blob);
     let mut v: serde_json::Value = serde_json::from_slice(json).ok()?;
     let inner = serde_json::to_string(path).ok()?;
     v.get_mut("fields")?.as_object_mut()?.insert("sample-path".into(), serde_json::Value::String(inner));
@@ -2427,7 +2440,7 @@ fn post_drop(x: i32, y: i32, path: &str, frame: isize) -> bool {
 
 /// The `sample-path` field of a Lemon Sampler (or Lemon Trio) state blob.
 pub(crate) fn sample_path_of(blob: &[u8]) -> Option<String> {
-    let json = blob.get(8..).filter(|_| blob.len() > 8 && blob[0] != b'{').unwrap_or(blob);
+    let json = state_json(blob);
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     let field = v.get("fields")?.get("sample-path")?.as_str()?;
     serde_json::from_str::<String>(field).ok()

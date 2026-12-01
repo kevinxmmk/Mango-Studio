@@ -39,6 +39,21 @@ pub fn palette() -> Palette {
     os_theme::design::palette(Design::Lemon, None)
 }
 
+/// Whether a nih-plug CLAP state blob carries its u64 little-endian length prefix: the first eight bytes, read as
+/// that length, are the JSON's length. The length is what tells, not the first byte: a JSON of 123, 379, ... bytes has
+/// a first length byte of `{` (0x7B), so reading "starts with `{`" as "bare JSON" misreads it and the state then parses
+/// as nothing. Bare JSON never satisfies the check: it starts `{"version"...`, whose first eight bytes as a length are
+/// far longer than the blob.
+pub fn has_length_prefix(blob: &[u8]) -> bool {
+    blob.len() > 8 && u64::from_le_bytes(blob[..8].try_into().unwrap()) as usize == blob.len() - 8
+}
+
+/// A nih-plug CLAP state blob's JSON: the bytes after its u64 length prefix, or the blob itself when it is bare JSON
+/// ([`has_length_prefix`]).
+pub fn state_json(blob: &[u8]) -> &[u8] {
+    if has_length_prefix(blob) { &blob[8..] } else { blob }
+}
+
 /// A menu to show: rows, what each does, submenus by row.
 #[derive(Clone, Debug)]
 pub struct MenuDef<C> {
@@ -130,6 +145,21 @@ pub fn no_modal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A length-prefixed state is told by its length, even when the JSON is 123 bytes long and the prefix's first
+    /// byte is `{`; bare JSON is left alone.
+    #[test]
+    fn the_length_prefix_is_told_by_its_length() {
+        for len in [100, 123, 379] {
+            let json = format!("{{\"version\":\"1\"}}{}", " ".repeat(len - 15));
+            let mut blob = (json.len() as u64).to_le_bytes().to_vec();
+            blob.extend_from_slice(json.as_bytes());
+            assert!(has_length_prefix(&blob), "prefixed at {len}");
+            assert_eq!(state_json(&blob), json.as_bytes());
+            assert!(!has_length_prefix(json.as_bytes()), "bare at {len}");
+            assert_eq!(state_json(json.as_bytes()), json.as_bytes());
+        }
+    }
 
     /// A 200 × 200 menu at (100, 100) whose row at y 40, 20 high, opened a submenu placed the way the popups place it:
     /// at the row's right end less 2 px (`left` true: flipped to the left of the menu).

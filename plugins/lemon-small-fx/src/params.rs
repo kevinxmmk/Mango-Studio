@@ -369,7 +369,7 @@ pub fn plugin_state_from_fl(spec: &Spec, fl: &[u8]) -> Vec<u8> {
 
 /// The original's saved state for a plugin state blob (see [`plugin_state_from_fl`]); `None` when it is not one.
 pub fn fl_from_plugin_state(spec: &Spec, blob: &[u8]) -> Option<Vec<u8>> {
-    let json = if blob.len() > 8 && blob[0] != b'{' { &blob[8..] } else { blob };
+    let json = os_plugkit::state_json(blob);
     let v: serde_json::Value = serde_json::from_str(std::str::from_utf8(json).ok()?).ok()?;
     let raw = normalized(spec, from_hex(v.get("fields")?.get(STATE_FIELD)?.as_str()?.trim_matches('"'))?);
     let params = v.get("params")?;
@@ -436,6 +436,37 @@ mod tests {
         assert_eq!(normalized(spec, b[..32].to_vec()), default_state(spec));
         let blob = plugin_state_from_fl(spec, &b);
         assert_eq!(fl_from_plugin_state(spec, &blob), Some(b));
+    }
+
+    /// Every effect's saved state round-trips through its plugin state: `plugin_state_from_fl` then
+    /// `fl_from_plugin_state` gives the original bytes back.
+    #[test]
+    fn every_state_round_trips_through_its_plugin_state() {
+        for spec in crate::tests::SPECS {
+            let fl = default_state(spec);
+            let blob = plugin_state_from_fl(spec, &fl);
+            assert_eq!(fl_from_plugin_state(spec, &blob), Some(fl), "{}", spec.name);
+        }
+    }
+
+    /// A plugin state whose JSON length is 123 mod 256 still reads back: its length prefix's first byte is `{`,
+    /// which used to be misread as bare JSON (the state then parsed as nothing).
+    #[test]
+    fn a_state_whose_json_is_123_mod_256_reads_back() {
+        for spec in crate::tests::SPECS {
+            let fl = default_state(spec);
+            let blob = plugin_state_from_fl(spec, &fl);
+            let json = std::str::from_utf8(&blob[8..]).unwrap();
+            // The next lengths at 123 mod 256 above this JSON's length (trailing spaces are JSON whitespace).
+            let base = json.len();
+            let first = base + (123usize + 256 - base % 256) % 256;
+            for len in [first, first + 256] {
+                let padded = format!("{json}{}", " ".repeat(len - base));
+                let mut blob = (padded.len() as u64).to_le_bytes().to_vec();
+                blob.extend_from_slice(padded.as_bytes());
+                assert_eq!(fl_from_plugin_state(spec, &blob), Some(fl.clone()), "{} at {len}", spec.name);
+            }
+        }
     }
 
     #[test]
