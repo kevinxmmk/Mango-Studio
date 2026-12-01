@@ -10,6 +10,10 @@ use crate::app::State;
 
 /// Normalised value change per logical pixel of vertical drag (1/1024: 512 px sweeps a bipolar knob's range).
 pub const PER_PX: f32 = 1.0 / 1024.0;
+/// A one-finger drag turns a knob this many times faster than the mouse: the phone's UI scale shrinks every finger
+/// drag to ~40% of its physical length in logical px, and a finger's travel is short — at the mouse rate a smooth
+/// knob needs ~17 cm of finger travel for a full sweep.
+pub const TOUCH_RATE: f32 = 4.0;
 /// How close (in semitones) master pitch must get to a semitone to snap onto it.
 pub const PITCH_SNAP: f32 = 0.2;
 /// Normalised value change per mouse-wheel notch (1/64).
@@ -149,6 +153,18 @@ impl KnobId {
 
     /// Value change per pixel of vertical drag.
     pub fn drag_rate(self) -> f32 {
+        self.rate(false)
+    }
+
+    /// Value change per pixel of a one-finger drag: the fine rates are `TOUCH_RATE` times coarser, so a finger's
+    /// short travel sweeps a useful range; the stepped and follow-the-pointer rates are already quick and stay.
+    pub fn touch_drag_rate(self) -> f32 {
+        self.rate(true)
+    }
+
+    /// The drag rate, mouse or touch: `fine` scales the mouse-fine rates for a finger.
+    fn rate(self, touch: bool) -> f32 {
+        let fine = |r: f32| if touch { r * TOUCH_RATE } else { r };
         match self {
             // spec: ui/channel-rack.md §11 (0.4 % / px volume, 0.8 % / px pan) and §7 (30 px = 17 % swing).
             KnobId::ChanVol(_) | KnobId::ChanPan(_) => 0.004,
@@ -156,12 +172,12 @@ impl KnobId {
             // A band's gain fader: its handle about follows the mouse over the graph's height.
             KnobId::Eq(_, _, 0) => 1.0 / 160.0,
             // A tension's side is half as many notches as a strength's (spec: ui/piano-strum.md §1).
-            KnobId::Strum(k) if k.tension() => 2.0 * PER_PX,
+            KnobId::Strum(k) if k.tension() => fine(2.0 * PER_PX),
             // The stepped controls move one value per 12 px.
             KnobId::Arp(k @ (crate::arpeggiate::Knob::TimeMul | crate::arpeggiate::Knob::Range)) => k.notch() / 12.0,
             // The level faders' handles follow the mouse.
-            KnobId::PianoDlg(k) => k.travel().map_or(PER_PX, |t| 1.0 / t),
-            _ => PER_PX,
+            KnobId::PianoDlg(k) => k.travel().map_or(fine(PER_PX), |t| 1.0 / t),
+            _ => fine(PER_PX),
         }
     }
 
@@ -507,6 +523,21 @@ mod tests {
         assert_eq!(LfoKnob::Amount.text(&d), "LFO amount: 50%");
         assert_eq!(LfoKnob::Speed.text(&ClipLfo { speed: 26259, ..d.clone() }), "LFO speed: 1 cycle per 16.00 beats");
         assert_eq!(LfoKnob::Pulse.text(&ClipLfo { pulse_width: -64, ..d }), "LFO pulse width: -50%");
+    }
+
+    /// A one-finger drag is coarser than the mouse's for the fine rates, so a finger's short travel sweeps a useful
+    /// range; the stepped and follow-the-pointer rates are already quick and stay.
+    #[test]
+    fn touch_drag_rates() {
+        assert_eq!(KnobId::Arp(crate::arpeggiate::Knob::Gate).touch_drag_rate(), PER_PX * TOUCH_RATE);
+        assert_eq!(KnobId::MasterVol.touch_drag_rate(), PER_PX * TOUCH_RATE);
+        assert_eq!(KnobId::MasterPitch.touch_drag_rate(), PER_PX * TOUCH_RATE);
+        assert_eq!(KnobId::Arp(crate::arpeggiate::Knob::TimeMul).touch_drag_rate(), KnobId::Arp(crate::arpeggiate::Knob::TimeMul).drag_rate());
+        assert_eq!(KnobId::Arp(crate::arpeggiate::Knob::Range).touch_drag_rate(), KnobId::Arp(crate::arpeggiate::Knob::Range).drag_rate());
+        assert_eq!(KnobId::ChanVol(0).touch_drag_rate(), 0.004);
+        assert_eq!(KnobId::Swing.touch_drag_rate(), 0.17 / 30.0);
+        assert_eq!(KnobId::Eq(1, 0, 0).touch_drag_rate(), 1.0 / 160.0);
+        assert_eq!(KnobId::Arp(crate::arpeggiate::Knob::Gate).drag_rate(), PER_PX, "the mouse rate is unchanged");
     }
 
     #[test]

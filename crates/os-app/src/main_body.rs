@@ -831,9 +831,12 @@ impl ApplicationHandler for Shell {
             if self.touch.long_press {
                 self.app.touch_right = true;
             }
+            // The batch comes from a finger: a knob drag started by it turns at the touch rate.
+            self.app.touch_press = true;
             for e in events {
                 self.window_event(el, _id, e);
             }
+            self.app.touch_press = false;
             // A two-finger pinch zooms the playlist / piano roll around the fingers' midpoint
             // (physical px, like the touch locations — converted here, as the mouse is).
             if let Some(p) = self.touch.take_pinch() {

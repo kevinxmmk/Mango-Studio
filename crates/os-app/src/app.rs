@@ -965,7 +965,8 @@ pub enum Drag {
     Velocity { last_x: f32, last_y: f32 },
     /// Right-drag in a channel lane deletes its points (a Lemon Studio choice, spec §7b).
     ControlErase { last_x: f32 },
-    Knob { id: crate::knobs::KnobId, y0: f32, v0: f32 },
+    /// A vertical knob drag (`touch`: the press came from a finger, so the touch rate applies).
+    Knob { id: crate::knobs::KnobId, y0: f32, v0: f32, touch: bool },
     /// The Mango skin's pan and separation bars: the value follows the mouse across the bar (`x0`, `w`).
     KnobX { id: crate::knobs::KnobId, x0: f32, w: f32 },
     /// Left button held on the piano keyboard: each key entered is auditioned (§8).
@@ -1333,6 +1334,10 @@ pub struct App {
     /// synthesizes the hold's right-click; read and cleared by `mouse_down_right`). The piano roll's menus
     /// open on it; a mouse right-click keeps the tool's own behaviour (spec: ui/piano-roll.md §9).
     pub touch_right: bool,
+    /// The press being fed comes from a finger, not the mouse (set by the touch layer around the batch it
+    /// synthesizes; read by `mouse_down` when it starts a knob drag). A finger's drag turns a knob at the
+    /// touch rate, a mouse drag at the mouse rate.
+    pub touch_press: bool,
     hover_rect: Option<Rect>,
     damage: Damage,
     /// Typing keyboard (spec: ui/typing-keyboard.md): keys held now as (physical key, rack row,
@@ -1626,6 +1631,7 @@ impl App {
             raise_at: None,
             armed_right: None,
             touch_right: false,
+            touch_press: false,
             hover_rect: None,
             damage: Damage::Full,
             typing_held: Vec::new(),
@@ -6024,8 +6030,9 @@ impl App {
                     }
                     self.damage_band(HINT_RECT);
                 }
-                Drag::Knob { id, y0, v0 } => {
-                    self.state.set_knob(id, v0 - (y - y0) * id.drag_rate());
+                Drag::Knob { id, y0, v0, touch } => {
+                    let rate = if touch { id.touch_drag_rate() } else { id.drag_rate() };
+                    self.state.set_knob(id, v0 - (y - y0) * rate);
                     self.record_knob(id);
                     self.multilink_knob(crate::typein::Target::Knob(id));
                     self.hint = Cow::Owned(self.state.knob_text(id));
@@ -9268,7 +9275,7 @@ impl App {
             }
             Action::Knob(id) => {
                 crate::history::knob(s, id, false);
-                self.drag = Some(Drag::Knob { id, y0: self.mouse.1, v0: s.knob(id) });
+                self.drag = Some(Drag::Knob { id, y0: self.mouse.1, v0: s.knob(id), touch: self.touch_press });
                 self.hint = Cow::Owned(s.knob_text(id));
             }
             // The docked effect window's parameter list: a drag scrolls it (Android, issue #117).
@@ -12930,6 +12937,101 @@ mod tests {
             app.mouse_up();
             assert!(app.state.project.mixer[i].eq[2][1] > os_model::EQ_DEFAULT[2][1]);
         }
+    }
+
+    /// The Arpeggiate dialog's knobs drag with one finger: press on a knob and drag up changes its
+    /// value, as a mouse drag does (Android: the round knobs could not be adjusted with one finger).
+    #[test]
+    fn arp_knobs_drag_with_one_finger() {
+        use crate::arpeggiate::Knob as AKnob;
+        use crate::knobs::KnobId;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.wins.iter_mut().for_each(|w| w.maxed = false);
+        app.state.z = vec![Win::PianoRoll];
+        frame(&mut app, &mut c, None);
+        app.open_arp();
+        frame(&mut app, &mut c, None);
+        // Time mul is stepped: dragging up 60 px moves it several steps.
+        let r = hit_rect(&app, &Action::Knob(KnobId::Arp(AKnob::TimeMul)));
+        let before = app.state.arp.set.time_mul;
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down();
+        app.mouse_move(r.cx(), r.cy() - 60.0);
+        app.mouse_up();
+        assert_ne!(app.state.arp.set.time_mul, before, "Time mul changes on a drag up");
+        // Gate starts at its maximum (100%): dragging up cannot raise it, so drag down 60 px instead.
+        let r = hit_rect(&app, &Action::Knob(KnobId::Arp(AKnob::Gate)));
+        let before = app.state.arp.set.gate;
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down();
+        app.mouse_move(r.cx(), r.cy() + 60.0);
+        app.mouse_up();
+        assert!(app.state.arp.set.gate < before, "Gate falls on a drag down");
+        // A Levels knob (PAN) also starts at its maximum: dragging down 60 px lowers it by about 6%.
+        let r = hit_rect(&app, &Action::Knob(KnobId::Arp(AKnob::Level(0))));
+        let before = app.state.arp.set.levels[0];
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down();
+        app.mouse_move(r.cx(), r.cy() + 60.0);
+        app.mouse_up();
+        assert!(app.state.arp.set.levels[0] < before, "PAN falls on a drag down");
+    }
+
+    /// A finger drag on an Arp knob, through the touch layer at phone scale, moves it by a useful amount: the
+    /// touch press becomes a mouse press and the moves become mouse moves, and the value follows the finger at the
+    /// touch rate (a 300 physical px drag down takes Gate from 100% to about half, not ~12% as the mouse rate did).
+    #[test]
+    fn arp_knob_drags_through_touch() {
+        use crate::arpeggiate::Knob as AKnob;
+        use crate::knobs::KnobId;
+        use crate::touch_mouse::TouchMouse;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.wins.iter_mut().for_each(|w| w.maxed = false);
+        app.state.z = vec![Win::PianoRoll];
+        frame(&mut app, &mut c, None);
+        app.open_arp();
+        frame(&mut app, &mut c, None);
+        // The phone's UI scale: one logical px is this many physical ones (Poco X3 Pro ~2.5).
+        let k = 2.5f64;
+        let mut touch = TouchMouse::default();
+        // As the shell does: the batch comes from a finger, so the press starts a touch-rate drag.
+        let feed = |app: &mut App, touch: &mut TouchMouse, t: Touch| {
+            app.touch_press = true;
+            for e in touch.event(t) {
+                match e {
+                    WindowEvent::CursorMoved { position, .. } => {
+                        app.mouse_move((position.x / k) as f32, (position.y / k) as f32);
+                    }
+                    WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => app.mouse_down(),
+                    WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => app.mouse_up(),
+                    _ => {}
+                }
+            }
+            app.touch_press = false;
+        };
+        let at = |p: (f64, f64), phase: TouchPhase| Touch { device_id: winit::event::DeviceId::dummy(), phase, location: PhysicalPosition::new(p.0, p.1), force: None, id: 1 };
+        // Time mul's knob, dragged up by a finger's 300 physical px (~120 logical px): the stepped rate is
+        // unchanged, so it moves several steps as before.
+        let r = hit_rect(&app, &Action::Knob(KnobId::Arp(AKnob::TimeMul)));
+        let (cx, cy) = (f64::from(r.cx()) * k, f64::from(r.cy()) * k);
+        let before = app.state.arp.set.time_mul;
+        feed(&mut app, &mut touch, at((cx, cy), TouchPhase::Started));
+        feed(&mut app, &mut touch, at((cx, cy - 300.0), TouchPhase::Moved));
+        feed(&mut app, &mut touch, at((cx, cy - 300.0), TouchPhase::Ended));
+        assert_ne!(app.state.arp.set.time_mul, before, "a finger drag up moves Time mul");
+        // Gate, dragged down by a finger's 300 physical px: at the touch rate it falls by about half.
+        let r = hit_rect(&app, &Action::Knob(KnobId::Arp(AKnob::Gate)));
+        let (cx, cy) = (f64::from(r.cx()) * k, f64::from(r.cy()) * k);
+        let before = app.state.arp.set.gate;
+        feed(&mut app, &mut touch, at((cx, cy), TouchPhase::Started));
+        feed(&mut app, &mut touch, at((cx, cy + 300.0), TouchPhase::Moved));
+        feed(&mut app, &mut touch, at((cx, cy + 300.0), TouchPhase::Ended));
+        assert!(app.state.arp.set.gate < before - 0.3, "a finger drag down moves Gate by a useful amount: {}", app.state.arp.set.gate);
+        assert!(app.state.arp.set.gate > 0.4, "not overshooting: {}", app.state.arp.set.gate);
     }
 
     #[test]
