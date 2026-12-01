@@ -88,10 +88,46 @@ pub fn restore(s: &mut State) -> bool {
 const FL_MIXER_SHARE: f32 = 0.5;
 const FL_MIXER_MIN_H: f32 = 435.0;
 
+/// The workspace is too narrow for FL's side-by-side layout: the Channel rack at its size and the Playlist at its
+/// smallest leave no room to work in (a phone held sideways, or a narrow desktop window). Below it the Playlist
+/// cannot sit beside the rack, so it takes the workspace instead (`phone`).
+pub fn narrow(s: &State) -> bool {
+    let w = s.work_rect();
+    w.w < s.rack_size.0 + 8.0 + Win::Playlist.min_size().0
+}
+
+/// The phone layout, for a narrow workspace: the Playlist maximized in the workspace (the centre), in front; the
+/// Mixer and the Channel rack closed — they open from the toolbar, the VIEW menu or their keys, and float over the
+/// Playlist while open. The Playlist's floating rect is the workspace too, so un-maximizing it leaves it there.
+pub fn phone(s: &mut State) {
+    if let Some(i) = Win::Playlist.slot() {
+        s.wins[i] = WinState { rect: s.work_rect(), maxed: true, mini: false };
+    }
+    s.z.retain(|&w| w != Win::Mixer && w != Win::ChannelRack);
+    if !s.z.contains(&Win::Playlist) {
+        s.z.push(Win::Playlist);
+    }
+}
+
+/// The Playlist is mostly outside the workspace — a window dragged off leaves only its title bar's strip in it
+/// (`win_clamp::KEEP_W` at the sides, `KEEP_TOP` above the bottom): less than half of it is inside. The saved layout
+/// of a phone run can leave it there, its title bar ("Playlist - Arrangement › Pattern 1") half cut off at the
+/// screen's bottom edge.
+pub fn playlist_adrift(s: &State) -> bool {
+    let r = s.win_rect(Win::Playlist);
+    let inside = s.work_rect().intersect(&r);
+    let area = r.w * r.h;
+    area <= 0.0 || inside.w * inside.h < area * 0.5
+}
+
 /// FL's layout on the workspace there is (a first start, `State::fl_layout`): the Channel rack at its top left, the
 /// Playlist floating right of it the whole height, behind the Mixer, and the Mixer floating along the bottom the whole
 /// width.
 pub fn fl_default(s: &mut State) {
+    // Too narrow for the rack and the Playlist side by side: the Playlist takes the workspace instead.
+    if narrow(s) {
+        return phone(s);
+    }
     let w = s.work_rect();
     s.rack_pos = (w.x + 4.0, w.y + 4.0);
     let mix_h = (w.h * FL_MIXER_SHARE).max(FL_MIXER_MIN_H).min(w.h * 0.6).max(Win::Mixer.min_size().1).round();
@@ -168,6 +204,52 @@ mod tests {
         assert!(pl.x >= s.rack_pos.0 + s.rack_size.0, "right of the channel rack");
         assert!(s.wins.iter().take(2).all(|ws| !ws.maxed));
         assert!((mx.h - (w.h * FL_MIXER_SHARE).round()).abs() < 1.0, "the mixer tall, as in FL: {} of {}", mx.h, w.h);
+    }
+
+    /// A narrow screen (a phone held sideways) cannot hold FL's side-by-side layout: the Playlist takes the
+    /// workspace instead, in front, with the Mixer and the Channel rack closed (they open from the toolbar, the VIEW
+    /// menu or their keys); a desktop screen still gets FL's layout.
+    #[test]
+    fn a_narrow_screen_puts_the_playlist_in_the_centre() {
+        let mut app = App::new(None);
+        let s = &mut app.state;
+        s.screen = (873.0, 393.0);
+        assert!(narrow(s), "a phone sideways is narrow: work {:?}", s.work_rect());
+        fl_default(s);
+        let work = s.work_rect();
+        assert!(s.wins[0].maxed, "the playlist maximized");
+        assert_eq!(s.win_rect(Win::Playlist), work, "the playlist is the workspace");
+        assert!(s.shown(Win::Playlist) && s.in_front(Win::Playlist), "in front");
+        assert!(!s.shown(Win::Mixer) && !s.shown(Win::ChannelRack), "mixer and rack closed");
+        // A desktop screen still gets FL's layout.
+        let mut wide = App::new(None);
+        let s = &mut wide.state;
+        s.screen = (2560.0, 1440.0);
+        assert!(!narrow(s));
+        fl_default(s);
+        assert!(!s.wins[0].maxed, "the playlist floats beside the rack");
+        assert!(s.shown(Win::Mixer) && s.shown(Win::ChannelRack));
+    }
+
+    /// The saved layout of a phone run can leave the Playlist adrift — only its title bar's strip inside the
+    /// workspace, half cut off at the bottom edge: less than half of it is inside, and the phone layout brings it
+    /// back; a Playlist that fits stays where it is.
+    #[test]
+    fn an_adrift_playlist_comes_back_to_the_centre() {
+        let mut app = App::new(None);
+        let s = &mut app.state;
+        s.screen = (873.0, 393.0);
+        let work = s.work_rect();
+        // Dragged down until only its title bar's strip is above the workspace's bottom.
+        s.wins[0].maxed = false;
+        s.wins[0].rect = Rect::new(work.x, work.bottom() - 15.0, 600.0, 300.0);
+        assert!(playlist_adrift(s), "only a 15 px strip inside: {:?}", s.win_rect(Win::Playlist));
+        phone(s);
+        assert_eq!(s.win_rect(Win::Playlist), s.work_rect(), "back in the centre");
+        // A Playlist that fits stays where it is.
+        s.wins[0].maxed = false;
+        s.wins[0].rect = Rect::new(work.x, work.y, 600.0, 300.0);
+        assert!(!playlist_adrift(s));
     }
 
     /// The main window grown after the first paint (maximized at the start): FL's layout follows the new workspace, until

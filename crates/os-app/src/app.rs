@@ -4513,10 +4513,15 @@ impl App {
         self.state.screen = canvas.size();
         self.state.ui_scale = canvas.scale;
         // A first start: the windows are laid out on the workspace the screen gives, as FL lays them out, again when
-        // the screen grows or shrinks before any window is placed by hand.
-        if self.state.fl_layout && self.state.fl_screen != self.state.screen {
+        // the screen grows or shrinks before any window is placed by hand. A narrow screen whose saved layout left
+        // the Playlist adrift gets the phone layout instead (`layout::phone`): the Playlist back in the centre.
+        if self.state.fl_screen != self.state.screen {
             self.state.fl_screen = self.state.screen;
-            crate::layout::fl_default(&mut self.state);
+            if self.state.fl_layout {
+                crate::layout::fl_default(&mut self.state);
+            } else if crate::layout::narrow(&self.state) && crate::layout::playlist_adrift(&self.state) {
+                crate::layout::phone(&mut self.state);
+            }
             if damage.is_some() {
                 self.invalidate();
             }
@@ -13304,6 +13309,32 @@ mod tests {
         assert_eq!(app.state.menu_open, Some(0), "the entry's press keeps the menu");
         app.mouse_up();
         assert_eq!(app.state.menu_open, None, "the entry's release runs it and closes the menu");
+    }
+
+    /// The Browser's own title bar has a hide button at its right end: it hides the panel, and the Playlist
+    /// (maximized) widens into the freed space; the toolbar's button brings it back.
+    #[test]
+    fn the_browser_title_bar_hides_the_panel() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.show_browser);
+        let before = app.state.win_rect(Win::Playlist);
+        // The title-bar button: a ToggleWin(Win::Browser) hit below the toolbar band, at the panel's right end.
+        let top = views::work_y(&app.state);
+        let r = app.hits.iter().filter(|h| h.action == Action::ToggleWin(Win::Browser)).map(|h| h.rect).find(|r| r.y >= top).expect("the title-bar hide button");
+        let bw = views::browser_w(&app.state) - 8.0;
+        assert!((r.x - (bw - 20.0)).abs() < 1.0, "at the title bar's right end: {r:?} (panel {bw})");
+        click(&mut app, &mut c, r);
+        assert!(!app.state.show_browser, "hidden");
+        let after = app.state.win_rect(Win::Playlist);
+        assert_eq!(after.x, 0.0, "the playlist reaches the left edge");
+        assert_eq!(after.w, before.w + views::browser_w(&app.state), "wider by the panel");
+        // Back, from the toolbar's button.
+        let r = app.hits.iter().filter(|h| h.action == Action::ToggleWin(Win::Browser)).map(|h| h.rect).find(|r| r.y < top).expect("the toolbar button");
+        click(&mut app, &mut c, r);
+        assert!(app.state.show_browser, "shown again");
+        assert_eq!(app.state.win_rect(Win::Playlist), before, "back as it was");
     }
 
     /// A damage-region repaint must give the pixels of a full repaint (anti-aliased edges cut by

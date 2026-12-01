@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use os_ui::{Color, Rect};
 
-use crate::app::{Action, State, Ui};
+use crate::app::{Action, State, Ui, Win};
 use crate::icons::{self, Icon};
 
 /// Row pitch and indent per depth level (spec: ui/browser.md §2).
@@ -735,6 +735,16 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect) {
             ui.c.stroke_rrect(Rect::new(r.x + 1.0, 86.0 + dy, r.w - 1.0, 16.0), 2.0, 1.2, t.browser_tab_outline);
         }
         icons::draw(ui.c, icon, Rect::new(r.x + 1.0, 87.0 + dy, 12.0, 14.0), if hov { t.glyph } else { t.text_dim });
+    }
+    // Hide the panel (its own toggle, at the title bar's right end, next to the playlist): the toolbar's Browser
+    // button, VIEW > Browser or Alt+F8 shows it again.
+    {
+        let r = Rect::new(bw - 20.0, 85.0 + dy, 16.0, 18.0);
+        let hov = ui.hit(r, Action::ToggleWin(Win::Browser), "Hide the browser (VIEW > Browser to show it again)");
+        if hov {
+            ui.c.stroke_rrect(Rect::new(r.x + 1.0, 86.0 + dy, r.w - 1.0, 16.0), 2.0, 1.2, t.browser_tab_outline);
+        }
+        icons::draw(ui.c, Icon::ArrowLeft, Rect::new(r.x + 1.0, 87.0 + dy, 12.0, 14.0), if hov { t.glyph } else { t.text_dim });
     }
     ui.c.text(os_ui::Font::new(14), 52.0, 85.0 + dy, t.text_dim, "Browser");
     // Tabs (spec ui/browser.md §1): FL's five without Online content, sharing the strip.
