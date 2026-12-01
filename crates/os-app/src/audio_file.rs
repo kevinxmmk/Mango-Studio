@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::Instant;
 
 use os_model::Note;
 use winit::keyboard::{Key, NamedKey};
@@ -61,11 +62,14 @@ pub struct AudioForm {
     pub kind: Kind,
     /// The open combo's list (the kind's), if one is.
     pub list: Option<u8>,
+    /// The file decoded on its thread (`audio_file_chosen`): held so the form's Accept finds it in `load_shared`'s
+    /// cache instead of decoding it again on the window's thread.
+    pub sample: Option<Arc<os_engine::sample::Sample>>,
 }
 
 impl AudioForm {
     pub fn new(path: PathBuf) -> AudioForm {
-        AudioForm { path, kind: Kind::Clip, list: None }
+        AudioForm { path, kind: Kind::Clip, list: None, sample: None }
     }
 
     /// The kind combo's text.
@@ -310,14 +314,28 @@ pub fn melody(samples: &[f32], rate: u32, ppq: u16, bpm: f64, progress: Option<(
 }
 
 impl App {
-    /// FILE ▸ Import ▸ Audio file...: the file chosen in the open dialog: the form asks what it becomes (a drop on the
-    /// playlist imports its clip without asking, as the playlist's drops do). The file stands read before the form: one
-    /// that does not decode is only a message, as a MIDI file that does not parse is.
+    /// FILE ▸ Import ▸ Audio file...: the file chosen in the open dialog: it is decoded on a thread of its own
+    /// behind the progress panel, and the form asks what it becomes once it is read. Decoding it here, on the
+    /// window's thread, froze the window (an ANR on Android) for a long file.
     pub(crate) fn audio_file_chosen(&mut self, path: PathBuf) {
-        if let Err(e) = os_engine::sample::load_shared(&path) {
-            return self.tell(Icon::Warning, TITLE, spans(&["Could not read ", &mf::file_name(&path), &format!(": {e}.")]));
+        start_decode(self, path, DecodeDone::Form);
+    }
+
+    /// The file as an audio clip at (`track`, `tick`) on the playlist (a drop from the browser or the file manager):
+    /// placed at once when its waveform is already read, else decoded on a thread of its own behind the progress
+    /// panel and placed when it is done.
+    pub(crate) fn place_audio_clip(&mut self, path: String, track: u16, tick: u32, done_msg: String) {
+        if self.state.playlist.wave_cached(&path) {
+            let s = &mut self.state;
+            s.message = Some(match crate::playlist::add_audio_clip(s, &path, track, tick) {
+                Some(_) => done_msg,
+                None => format!("Could not read {} as audio", mf::file_name(std::path::Path::new(&path))),
+            });
+            self.invalidate();
+            return;
         }
-        self.show_form(Body::Project(Form::Audio(Box::new(AudioForm::new(path)))));
+        self.state.message = Some(format!("Reading {}…", mf::file_name(std::path::Path::new(&path))));
+        start_decode(self, PathBuf::from(path), DecodeDone::Place { track, tick, done_msg });
     }
 
     /// A click on a part of the audio form; `Some` closes it. With the list open, a click picks from it or only closes
@@ -480,6 +498,92 @@ pub fn paint_melody(c: &mut os_ui::Canvas, t: &os_theme::Palette, j: &MelodyJob)
     crate::loading::panel(c, t, "Importing audio", &format!("{}   {:.0} %", j.name, p * 100.0), p);
 }
 
+/// What the decode thread hands back: the file as chosen, and its decoded samples.
+pub struct Decoded {
+    pub path: PathBuf,
+    pub sample: Arc<os_engine::sample::Sample>,
+}
+
+/// What happens with the decoded file.
+pub enum DecodeDone {
+    /// The import's form asks what the file becomes.
+    Form,
+    /// The file lands as an audio clip at this track and tick on the playlist, with this status message.
+    Place { track: u16, tick: u32, done_msg: String },
+}
+
+/// A file being read for an audio import or a drop on the playlist: its decode runs on a thread of its own behind the
+/// progress panel — decoding it on the window's thread froze the window (an ANR on Android) — and the form shows, or
+/// the clip lands, when it is done (`decode_tick`).
+pub struct DecodeJob {
+    rx: Receiver<Result<Decoded, String>>,
+    /// The file's name, for the panel and the messages.
+    pub name: String,
+    done: DecodeDone,
+    started: Instant,
+}
+
+/// Starts the file's decode on a thread of its own (`done` when it is read): the file is resolved as the waveform's
+/// decode resolves it, so the waveform the form or the drop reads afterwards finds it in the cache.
+fn start_decode(app: &mut App, path: PathBuf, done: DecodeDone) {
+    let (tx, rx) = channel();
+    let name = mf::file_name(&path).to_string();
+    let job = DecodeJob { rx, name, done, started: Instant::now() };
+    let file = crate::plugins::resolve_sample(&path.to_string_lossy());
+    let spawned = std::thread::Builder::new().name("audio-decode".into()).spawn(move || {
+        let r = os_engine::sample::load_shared(std::path::Path::new(&file))
+            .map(|sample| Decoded { path, sample })
+            .map_err(|e| e.to_string());
+        let _ = tx.send(r);
+    });
+    match spawned {
+        Ok(_) => {
+            app.decode_job = Some(job);
+            app.invalidate();
+        }
+        Err(e) => app.tell(Icon::Warning, TITLE, spans(&["Could not start reading ", &job.name, &format!(": {e}.")])),
+    }
+}
+
+/// Follows the decode thread: while it works the panel's time is repainted; when it is over, the form shows with the
+/// decoded file held (its Accept finds it in the cache), or the clip lands, or the file says why it does not decode.
+pub fn decode_tick(app: &mut App) {
+    let Some(j) = &app.decode_job else { return };
+    let result: Result<Decoded, String> = match j.rx.try_recv() {
+        Ok(r) => r,
+        Err(TryRecvError::Empty) => {
+            app.damage_rect(crate::loading::panel_rect(app.state.screen).outset(4.0));
+            return;
+        }
+        Err(TryRecvError::Disconnected) => Err("the decoder stopped".into()),
+    };
+    let job = app.decode_job.take().expect("checked");
+    match result {
+        Ok(d) => match job.done {
+            DecodeDone::Form => {
+                let mut f = AudioForm::new(d.path);
+                f.sample = Some(d.sample);
+                app.show_form(Body::Project(Form::Audio(Box::new(f))));
+            }
+            DecodeDone::Place { track, tick, done_msg } => {
+                let text = d.path.to_string_lossy().into_owned();
+                app.state.message = Some(match crate::playlist::add_audio_clip(&mut app.state, &text, track, tick) {
+                    Some(_) => done_msg,
+                    None => format!("Could not read {} as audio", mf::file_name(&d.path)),
+                });
+            }
+        },
+        Err(e) => app.tell(Icon::Warning, TITLE, spans(&["Could not read ", &job.name, &format!(": {e}.")])),
+    }
+    app.invalidate();
+}
+
+/// The progress panel: the file and how long its decode has taken (the decode gives no % of its own).
+pub fn paint_decode(c: &mut os_ui::Canvas, t: &os_theme::Palette, j: &DecodeJob) {
+    let secs = j.started.elapsed().as_secs_f32();
+    crate::loading::panel(c, t, "Importing audio", &format!("{}   {:.0} s", j.name, secs), (secs / 10.0).min(1.0));
+}
+
 /// The wav a test writes: `tones`'s sines one after another (hz, seconds), at 44100.
 #[cfg(test)]
 fn sine_wav(path: &std::path::Path, tones: &[(f64, f64)], amp: f32) -> PathBuf {
@@ -524,6 +628,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         panic!("the tracker did not finish");
+    }
+
+    /// The decode thread is given ticks until the form shows (or the message for a file that does not decode).
+    fn finish_decode(app: &mut App) {
+        for _ in 0..5000 {
+            decode_tick(app);
+            if app.decode_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the decode did not finish");
     }
 
     fn tone(hz: f64, secs: f64, amp: f64, rate: u32) -> Vec<f32> {
@@ -585,6 +701,7 @@ mod tests {
         sine_wav(&path, &[(440.0, 0.5)], 0.7);
         let mut app = test_app();
         app.audio_file_chosen(path.clone());
+        finish_decode(&mut app);
         let f = form(&app).expect("the form shows");
         assert_eq!(f.kind, Kind::Clip, "the clip is the default");
         assert_eq!(f.combo_text(), "Audio clip");
@@ -593,6 +710,37 @@ mod tests {
         assert!(!app.modal_open(), "the form closed");
         assert_eq!(crate::playlist::clips(&app.state).len(), n0 + 1, "the clip landed");
         assert!(app.state.message.as_deref().is_some_and(|m| m.contains("Imported audio")));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The file's decode runs off the window's thread: choosing it starts the job (no form yet), and the form shows
+    /// once the thread is done, holding the decode.
+    #[test]
+    fn the_import_decodes_off_the_window_thread() {
+        let path = std::env::temp_dir().join(format!("os_audio_decode_thread_{}.wav", std::process::id()));
+        sine_wav(&path, &[(440.0, 0.5)], 0.7);
+        let mut app = test_app();
+        app.audio_file_chosen(path.clone());
+        assert!(app.decode_job.is_some(), "the decode runs behind the panel");
+        assert!(form(&app).is_none(), "no form until the file is read");
+        finish_decode(&mut app);
+        let f = form(&app).expect("the form shows once read");
+        assert!(f.sample.is_some(), "the form holds the decode");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A drop of a file whose waveform is not read yet decodes on the thread and lands when it is done.
+    #[test]
+    fn a_drop_decodes_then_lands() {
+        let path = std::env::temp_dir().join(format!("os_audio_drop_decode_{}.wav", std::process::id()));
+        sine_wav(&path, &[(440.0, 0.5)], 0.7);
+        let mut app = test_app();
+        let n0 = crate::playlist::clips(&app.state).len();
+        app.place_audio_clip(path.to_string_lossy().into_owned(), 0, 0, "Added audio clip".into());
+        assert_eq!(crate::playlist::clips(&app.state).len(), n0, "nothing lands until the file is read");
+        finish_decode(&mut app);
+        assert_eq!(crate::playlist::clips(&app.state).len(), n0 + 1, "the clip lands");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("Added audio clip")));
         let _ = std::fs::remove_file(path);
     }
 
@@ -605,6 +753,7 @@ mod tests {
             sine_wav(&path, &[(440.0, 1.0)], 0.7);
             let mut app = test_app();
             app.audio_file_chosen(path.clone());
+            finish_decode(&mut app);
             // The kind through the form's own clicks: the combo's list, the kind's entry, then Accept.
             app.audio_form_click(FHit::Combo(0));
             app.audio_form_click(FHit::Item(match kind {
@@ -656,10 +805,12 @@ mod tests {
         let mut app = test_app();
         let before = app.state.project.clone();
         app.audio_file_chosen(bad);
+        finish_decode(&mut app);
         assert!(form(&app).is_none(), "no form for a file that does not decode");
         let Some(Body::Msg(m)) = app.state.dialogs.last().map(|d| &d.body) else { panic!("a message") };
         assert!(m.plain().contains("Could not read"), "{}", m.plain());
         app.audio_file_chosen(silent);
+        finish_decode(&mut app);
         let mut f = form(&app).expect("the form shows for the silent file").clone();
         f.kind = Kind::Monk;
         app.audio_form_closed(f, Reply::Button(Answer::Ok));
@@ -677,6 +828,7 @@ mod tests {
         sine_wav(&path, &[(440.0, 0.3)], 0.7);
         let mut app = test_app();
         app.audio_file_chosen(path.clone());
+        finish_decode(&mut app);
         assert!(app.audio_form_click(FHit::Combo(0)).is_none());
         assert_eq!(form(&app).unwrap().list, Some(0));
         assert!(app.audio_form_click(FHit::Item(2)).is_none());

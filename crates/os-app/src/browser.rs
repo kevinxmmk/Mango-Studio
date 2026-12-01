@@ -559,10 +559,7 @@ impl App {
             Item::Sample(path) => {
                 if let Some((track, tick)) = spot {
                     let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
-                    s.message = Some(match pl::add_audio_clip(s, &path, track, tick) {
-                        Some(_) => format!("Added audio clip {name}"),
-                        None => format!("Could not read {name} as audio"),
-                    });
+                    self.place_audio_clip(path, track, tick, format!("Added audio clip {name}"));
                 } else if win == Some(Win::ChannelRack) {
                     self.sample_to_rack(path, y);
                 }

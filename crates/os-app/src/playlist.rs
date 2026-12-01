@@ -848,6 +848,12 @@ impl PlaylistState {
         self.pick_rows[self.picker as usize]
     }
 
+    /// Whether the waveform of `path` is already read (its decode is done, or it failed): a drop places at once then,
+    /// without decoding the file on the window's thread.
+    pub fn wave_cached(&self, path: &str) -> bool {
+        self.waves.borrow().contains_key(path)
+    }
+
     /// The waveform of a sample path (loaded and summarised once).
     pub fn wave(&self, path: &str) -> Option<Rc<Wave>> {
         if let Some(w) = self.waves.borrow().get(path) {
@@ -1432,10 +1438,17 @@ pub fn source_len(s: &State, src: ClipSource) -> u32 {
 }
 
 /// Ticks a dropped sample's audio clip would take (the whole sample at the tempo; a fresh audio clip has no stretch
-/// and the channel pitch does not apply, `audio_ticks`), 0 while its waveform is not loaded — the drop-zone ghost's
-/// length (issue #4).
+/// and the channel pitch does not apply, `audio_ticks`) — the drop-zone ghost's length (issue #4): its waveform's
+/// when that is already read, else the length its headers give. A drag's ghost must not decode the file on the
+/// window's thread (a long file's decode there froze the window).
 pub fn sample_len(s: &State, path: &str) -> u32 {
-    let secs = s.playlist.wave(path).map_or(0.0, |w| w.secs());
+    let secs = match s.playlist.waves.borrow().get(path).and_then(|w| w.as_ref().map(|w| w.secs())) {
+        Some(secs) => secs,
+        None => {
+            let file = crate::plugins::resolve_sample(path);
+            os_engine::sample::header_length(std::path::Path::new(&file)).map_or(0.0, |(frames, rate)| frames as f64 / f64::from(rate.max(1)))
+        }
+    };
     if secs <= 0.0 {
         return 0;
     }

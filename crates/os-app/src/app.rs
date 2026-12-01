@@ -1463,6 +1463,10 @@ pub struct App {
     /// The audio import's tracker at work (the form chose 8-bit or monk): its frames run on a thread of their own
     /// behind the progress panel (`crate::audio_file::MelodyJob`), input waits, and the notes land when it is done.
     pub(crate) melody_job: Option<crate::audio_file::MelodyJob>,
+    /// An audio file being read for FILE ▸ Import ▸ Audio file... or a drop on the playlist: its decode runs on a
+    /// thread of its own behind the progress panel (`crate::audio_file::DecodeJob`), input waits, and the form shows
+    /// — or the clip lands — when it is done.
+    pub(crate) decode_job: Option<crate::audio_file::DecodeJob>,
     /// The running export opens the file manager on its first file when done (Open the folder when done).
     export_reveal: bool,
     /// The running export is PATTERNS > Quick render as audio clip / Render and replace's (spec: ui/pattern-render.md):
@@ -1689,6 +1693,7 @@ impl App {
             missing: Default::default(),
             zipping: None,
             melody_job: None,
+            decode_job: None,
             host_deadline: None,
             host_more: false,
             export: None,
@@ -2564,7 +2569,7 @@ impl App {
     /// A project is loading or an export is rendering: the window shows the progress and takes no input (spec:
     /// ui/project-loading.md §2).
     pub fn loading(&self) -> bool {
-        self.loading.is_some() || self.export.is_some() || self.missing.search.is_some() || self.zipping.is_some() || self.melody_job.is_some()
+        self.loading.is_some() || self.export.is_some() || self.missing.search.is_some() || self.zipping.is_some() || self.melody_job.is_some() || self.decode_job.is_some()
     }
 
     /// The opened project's loading, for the startup splash: its progress (0..=1) and step, while it loads.
@@ -2672,6 +2677,7 @@ impl App {
         crate::zipped::tick(self);
         crate::freesound::tick(self);
         crate::audio_file::melody_tick(self);
+        crate::audio_file::decode_tick(self);
         self.midi_tick();
         self.mixer_tick();
         crate::presets::pending_tick(self);
@@ -4620,6 +4626,9 @@ impl App {
         if let Some(j) = &self.melody_job {
             crate::audio_file::paint_melody(canvas, &self.theme.colors, j);
         }
+        if let Some(j) = &self.decode_job {
+            crate::audio_file::paint_decode(canvas, &self.theme.colors, j);
+        }
         if let Some((name, p)) = &self.export {
             let status = format!("Rendering {name}   {:.0} %", p * 100.0);
             crate::loading::panel(canvas, &self.theme.colors, "Exporting", &status, *p);
@@ -4761,11 +4770,8 @@ impl App {
         let track = g.track_at(y);
         let tick = crate::playlist::snap_place(s, &g, g.tick_at(x), self.alt);
         let name = path.to_string_lossy().into_owned();
-        s.message = Some(match crate::playlist::add_audio_clip(s, &name, track, tick) {
-            Some(_) => format!("Added audio clip {}", path.display()),
-            None => format!("Could not read {} as audio", path.display()),
-        });
-        self.invalidate();
+        let done_msg = format!("Added audio clip {}", path.display());
+        self.place_audio_clip(name, track, tick, done_msg);
     }
 
     /// FILE ▸ Import ▸ Audio file...: the open dialog with the rack's Load sample filter — every kind of audio the
@@ -16318,6 +16324,13 @@ mod tests {
         assert!(ghost2.rect.x - ghost.rect.x > 1.0, "the ghost follows the pointer");
         // The release places exactly the ghost.
         app.mouse_up();
+        for _ in 0..5000 {
+            crate::audio_file::decode_tick(&mut app);
+            if app.decode_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let clips = crate::playlist::clips(&app.state);
         assert_eq!(clips.len(), n0 + 1);
         assert_eq!(g.clip_rect(clips.last().unwrap()), ghost2.rect, "the ghost is what landed");
@@ -16330,6 +16343,13 @@ mod tests {
         app.mouse_move(x3, y3);
         assert!(crate::views::playlist::drop_ghost(&app.state, grid, x3, y3).is_none(), "no ghost for a file that will not decode");
         app.mouse_up();
+        for _ in 0..5000 {
+            crate::audio_file::decode_tick(&mut app);
+            if app.decode_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert_eq!(crate::playlist::clips(&app.state).len(), n0 + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16357,6 +16377,14 @@ mod tests {
         let n0 = crate::playlist::clips(&app.state).len();
         crate::dialog::fake::answer(Some(path.clone()));
         crate::playlist::run(&mut app, crate::playlist::Cmd::AudioImport);
+        // The file is decoded on its thread before the form shows.
+        for _ in 0..5000 {
+            crate::audio_file::decode_tick(&mut app);
+            if app.decode_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         // The import's form asks what the file becomes: Accept keeps the clip (the default kind).
         app.dialog_click(crate::dialog::DHit::Form(crate::project_forms::FHit::Main));
         let clips = crate::playlist::clips(&app.state);
@@ -16378,6 +16406,13 @@ mod tests {
         std::fs::write(&bad, b"x").unwrap();
         crate::dialog::fake::answer(Some(bad));
         crate::playlist::run(&mut app, crate::playlist::Cmd::AudioImport);
+        for _ in 0..5000 {
+            crate::audio_file::decode_tick(&mut app);
+            if app.decode_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let Some(crate::dialog::Body::Msg(m)) = app.state.dialogs.last().map(|d| &d.body) else { panic!("a message") };
         assert!(m.plain().contains("Could not read"), "{}", m.plain());
         assert_eq!(crate::playlist::clips(&app.state).len(), n0 + 1, "nothing placed for the bad file");

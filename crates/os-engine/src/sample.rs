@@ -137,7 +137,7 @@ pub fn length(path: &Path) -> Option<(u64, u32)> {
 }
 
 /// The length the file's headers give, without decoding it.
-fn header_length(path: &Path) -> Option<(u64, u32)> {
+pub fn header_length(path: &Path) -> Option<(u64, u32)> {
     let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
