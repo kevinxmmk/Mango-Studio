@@ -50,6 +50,8 @@ pub enum NCmd {
     Press(PKey, bool, bool, bool),
     /// Cut: the selected notes to the clipboard, then deleted.
     Cut,
+    /// Paste the clipboard at a tick (the grid menu's Paste, at the long-pressed tick).
+    PasteAt(u32),
     /// Scale highlighting (Alt+H): on or off, the root note (0 = C), the scale (a `chords` entry).
     ScaleToggle,
     ScaleRoot(u8),
@@ -151,6 +153,27 @@ fn edit_menu(s: &State) -> Vec<PItem> {
         PItem::sep(),
         PItem::not_yet("Select tracks when samples are dropped"),
     ]
+}
+
+/// Right-click (long-press on touch) on the piano roll's grid: the selection's clipboard, pasted at the
+/// long-pressed tick.
+pub fn grid_menu(s: &State, tick: u32, x: f32, y: f32) -> Popup {
+    let has_sel = !s.piano.selection(s.pattern, crate::piano::channel(s)).is_empty();
+    let mut cut = item("Cut", NCmd::Cut).key("Ctrl+X");
+    cut.enabled = has_sel;
+    let mut copy = item("Copy", NCmd::Press(PKey::Ch("c"), true, false, false)).key("Ctrl+C");
+    copy.enabled = has_sel;
+    let mut paste = item("Paste", NCmd::PasteAt(tick)).key("Ctrl+V");
+    paste.enabled = !s.piano.clipboard.is_empty();
+    let items = vec![
+        cut,
+        copy,
+        paste,
+        item("Duplicate", NCmd::Duplicate).key("Ctrl+B"),
+        PItem::sep(),
+        item("Delete", NCmd::Press(PKey::Delete, false, false, false)).key("Del"),
+    ];
+    Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
 /// Root note `r` (0 = C) as the scale menu names it.
@@ -563,6 +586,11 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             duplicate(s);
             return None;
         }
+        NCmd::PasteAt(at) => {
+            let clip = s.piano.clipboard.clone();
+            piano::paste(s, &clip, at);
+            return None;
+        }
         NCmd::Strum => {
             app.open_strum();
             return None;
@@ -838,6 +866,36 @@ mod tests {
         let mut a = App::new(None);
         a.state.selected_channel = 4;
         a
+    }
+
+    /// The grid menu's Copy / Paste: copy the selected notes, paste them at the long-pressed tick; paste with
+    /// an empty clipboard adds nothing.
+    #[test]
+    fn the_grid_menu_copies_and_pastes_at_the_pressed_tick() {
+        let mut a = app();
+        a.state.raise(crate::app::Win::PianoRoll);
+        piano::pattern_mut(&mut a.state).notes.push(Note::step(4, 0));
+        piano::pattern_mut(&mut a.state).notes.push(Note::step(4, 96));
+        let ch = piano::channel(&a.state).unwrap();
+        a.state.piano.select(a.state.pattern, ch, vec![0, 1]);
+        // Paste is off until something is copied.
+        let entry = |a: &App, name: &str| grid_menu(&a.state, 960, 0.0, 0.0).items.into_iter().find(|i| i.label == name).unwrap();
+        assert!(!entry(&a, "Paste").enabled, "nothing copied yet");
+        // Copy via the menu's Copy entry, paste at tick 960.
+        let Cmd::Piano(copy) = entry(&a, "Copy").cmd else { panic!() };
+        run(&mut a, copy);
+        assert_eq!(a.state.piano.clipboard.len(), 2);
+        assert!(entry(&a, "Paste").enabled);
+        let Cmd::Piano(paste) = entry(&a, "Paste").cmd else { panic!() };
+        let n = piano::notes(&a.state).len();
+        run(&mut a, paste);
+        assert_eq!(piano::notes(&a.state).len(), n + 2, "pasted");
+        let pasted = &piano::notes(&a.state)[n..];
+        assert_eq!(pasted.iter().map(|nt| (nt.position, nt.key)).collect::<Vec<_>>(), vec![(960, 60), (1056, 60)], "at the pressed tick, spacing kept");
+        // Paste with an empty clipboard adds nothing.
+        a.state.piano.clipboard.clear();
+        run(&mut a, NCmd::PasteAt(1920));
+        assert_eq!(piano::notes(&a.state).len(), n + 2);
     }
 
     /// The ▸ menu's Edit entries do what their shortcuts do: Transpose up moves the selected note a key, Cut takes it to

@@ -7049,6 +7049,24 @@ impl App {
                     return;
                 }
             }
+            // The piano roll's grid (long-press on touch): the selection's clipboard menu, pasted at the
+            // long-pressed tick. A note joins the selection first, so Copy takes it.
+            Some(Action::PianoNote(i)) => {
+                let ch = crate::piano::channel(&self.state);
+                if !self.state.piano.selection(self.state.pattern, ch).contains(i) {
+                    if let Some(ch) = ch {
+                        self.state.piano.select(self.state.pattern, ch, vec![*i]);
+                    }
+                }
+                let tick = self.piano_geom().map_or(0, |g| crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt));
+                self.state.playlist.popup = Some(crate::piano_tools::grid_menu(&self.state, tick, x, y));
+                return self.invalidate();
+            }
+            Some(Action::PianoGrid) => {
+                let tick = self.piano_geom().map_or(0, |g| crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt));
+                self.state.playlist.popup = Some(crate::piano_tools::grid_menu(&self.state, tick, x, y));
+                return self.invalidate();
+            }
             _ => {}
         }
         if self.state.playlist.popup.is_some() && !matches!(action, Some(Action::PlPopup(_) | Action::PlPopupSub(_) | Action::PlPopupSub2(_))) {
@@ -10980,7 +10998,8 @@ mod tests {
         let i = pl::clips(&a.state).len() - 1;
         let menu = pl::clip_menu(&a.state, i, 0.0, 0.0);
         let labels: Vec<&str> = menu.items.iter().filter(|it| !it.sep).map(|it| it.label.as_ref()).collect();
-        assert_eq!(labels, ["Pattern clip", "Preview", "Muted", "Rename and color...", "Change color...", "Random color", "Select source pattern", "Edit pattern", "Make unique", "Select all similar clips", "Delete", "Use current time signature from", "Region", "Select region", "Chop"]);
+        assert_eq!(labels, ["Pattern clip", "Preview", "Cut", "Copy", "Paste", "Duplicate", "Muted", "Rename and color...", "Change color...", "Random color", "Select source pattern", "Edit pattern", "Make unique", "Select all similar clips", "Delete", "Use current time signature from", "Region", "Select region", "Chop"]);
+        assert!(!menu.items.iter().find(|it| it.label == "Paste").unwrap().enabled, "Paste is off until something is copied");
         // Chop ▸ Beat: a two-bar clip in 4/4 is eight beats.
         let beat = u32::from(a.state.project.ppq);
         pl::run(&mut a, pl::Cmd::ChopGrid(i, pl::ChopGrid::Beat));
@@ -10997,6 +11016,37 @@ mod tests {
         pl::run(&mut a, pl::Cmd::ClipRegion(i, beat, 3 * beat));
         let c = pl::clips(&a.state)[i];
         assert_eq!((c.window, c.length), (Some((f64::from(beat), f64::from(3 * beat))), 2 * beat));
+    }
+
+    /// Copy a clip, paste it at another bar and track: the copy lands there with the same length and source,
+    /// the original stays; paste with an empty clipboard adds nothing.
+    #[test]
+    fn copy_paste_puts_the_clip_at_a_new_bar_and_track() {
+        use crate::playlist as pl;
+        let mut a = App::new(None);
+        a.state.project = test_project();
+        let bar = a.state.project.bar_ticks();
+        pl::arr_mut(&mut a.state).clips.push(os_model::Clip::new(0, 2 * bar, 0, os_model::ClipSource::Pattern(1)));
+        // Paste with nothing copied adds nothing.
+        pl::run(&mut a, pl::Cmd::PasteAt(4 * bar, 2));
+        assert_eq!(pl::clips(&a.state).len(), 1);
+        // The clip menu's Paste is off until something is copied, on after.
+        let menu = pl::clip_menu(&a.state, 0, 0.0, 0.0);
+        assert!(!menu.items.iter().find(|it| it.label == "Paste").unwrap().enabled);
+        a.state.playlist.sel = vec![0];
+        pl::run(&mut a, pl::Cmd::Copy);
+        let menu = pl::clip_menu(&a.state, 0, 0.0, 0.0);
+        assert!(menu.items.iter().find(|it| it.label == "Paste").unwrap().enabled);
+        // Paste at bar 5 on track 2.
+        pl::run(&mut a, pl::Cmd::PasteAt(4 * bar, 2));
+        let cs = pl::clips(&a.state);
+        assert_eq!(cs.len(), 2);
+        assert_eq!((cs[1].position, cs[1].track, cs[1].length, cs[1].source), (4 * bar, 2, 2 * bar, os_model::ClipSource::Pattern(1)));
+        assert_eq!((cs[0].position, cs[0].track), (0, 0), "the original stays");
+        assert_eq!(a.state.playlist.sel, vec![1], "the pasted clips become the selection");
+        // Undo takes the pasted clip back.
+        crate::history::undo(&mut a.state);
+        assert_eq!(pl::clips(&a.state).len(), 1);
     }
 
     /// Random colour gives a clip a different colour each press (issue #139: it seeded from the clip count and

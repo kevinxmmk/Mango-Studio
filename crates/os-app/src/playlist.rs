@@ -266,6 +266,9 @@ pub enum Cmd {
     Cut,
     Copy,
     Paste,
+    /// Paste at a tick on a track: the earliest clip starts there, the topmost clip lands on that track
+    /// (the grid menu's Paste, at the long-pressed place; the track menu's Paste, on that track).
+    PasteAt(u32, u16),
     Duplicate,
     Delete,
     ShiftTime(i32),
@@ -1918,14 +1921,25 @@ pub fn copy(s: &mut State) {
 
 /// Paste at the song position, keeping the clips' tracks and spacing.
 pub fn paste(s: &mut State) {
+    let top = s.playlist.clipboard.iter().map(|c| c.track).min().unwrap_or(0);
+    paste_at(s, s.playlist.pos, top);
+}
+
+/// Paste at `tick` on `track`: the earliest clip starts there, the topmost clip lands on `track`, the clips'
+/// relative positions and track spacing kept (the song position's paste is this, on the clips' own tracks).
+/// Tracks never go below 0 or past the last one.
+pub fn paste_at(s: &mut State, tick: u32, track: u16) {
     let cb = s.playlist.clipboard.clone();
     let Some(first) = cb.iter().map(|c| c.position).min() else { return };
-    let at = s.playlist.pos;
+    let Some(top) = cb.iter().map(|c| c.track).min() else { return };
+    let dt = tick as i64 - first as i64;
+    let dtr = track as i64 - top as i64;
     let arr = arr_mut(s);
     let start = arr.clips.len();
     for c in cb {
         let mut n = c;
-        n.position = at + (c.position - first);
+        n.position = (i64::from(c.position) + dt).max(0) as u32;
+        n.track = (i64::from(c.track) + dtr).clamp(0, i64::from(TRACKS - 1)) as u16;
         n.set_id(0);
         arr.clips.push(n);
     }
@@ -2717,9 +2731,16 @@ pub fn clip_menu(s: &State, i: usize, x: f32, y: f32) -> Popup {
     if let ClipSource::Pattern(n) = c.source {
         return pattern_clip_menu(s, i, n, x, y);
     }
+    let mut paste = PItem::new("Paste", Cmd::Paste).key("Ctrl+V");
+    paste.enabled = !s.playlist.clipboard.is_empty();
     let mut items = vec![
         PItem::head(head),
         PItem::new("Preview", Cmd::ClipPreview(i)),
+        PItem::sep(),
+        PItem::new("Cut", Cmd::Cut).key("Ctrl+X"),
+        PItem::new("Copy", Cmd::Copy).key("Ctrl+C"),
+        paste,
+        PItem::new("Duplicate", Cmd::Duplicate).key("Ctrl+B"),
         PItem::sep(),
         PItem::new("Muted", Cmd::ClipMute(i)).mark(Mark::Check(c.muted)),
         PItem::sep(),
@@ -2778,9 +2799,16 @@ fn pattern_clip_menu(s: &State, i: usize, n: u16, x: f32, y: f32) -> Popup {
         regions.push(PItem::new("(no regions: add markers in the piano roll)", Cmd::Nothing).off());
     }
     let chops = chop_items(i, false);
+    let mut paste = PItem::new("Paste", Cmd::Paste).key("Ctrl+V");
+    paste.enabled = !s.playlist.clipboard.is_empty();
     let items = vec![
         PItem::head("Pattern clip"),
         PItem::new("Preview", Cmd::ClipPreview(i)),
+        PItem::sep(),
+        PItem::new("Cut", Cmd::Cut).key("Ctrl+X"),
+        PItem::new("Copy", Cmd::Copy).key("Ctrl+C"),
+        paste,
+        PItem::new("Duplicate", Cmd::Duplicate).key("Ctrl+B"),
         PItem::sep(),
         PItem::new("Muted", Cmd::ClipMute(i)).mark(Mark::Check(c.muted)),
         PItem::sep(),
@@ -2948,6 +2976,8 @@ pub fn track_menu(s: &State, t: u16, x: f32, y: f32, tick: u32) -> Popup {
     .into_iter()
     .map(|(n, c)| PItem::new(n, Cmd::TrackColor(t, c)))
     .collect();
+    let mut paste = PItem::new("Paste", Cmd::PasteAt(tick, t)).key("Ctrl+V");
+    paste.enabled = !s.playlist.clipboard.is_empty();
     let items = vec![
         PItem::head("Track"),
         PItem::new("Rename...", Cmd::TrackRename(t)),
@@ -2955,6 +2985,7 @@ pub fn track_menu(s: &State, t: u16, x: f32, y: f32, tick: u32) -> Popup {
         // The instruments straight onto the track (issue #2): the pick adds the channel and a clip of a new
         // pattern here, at the song position.
         PItem::sub("Insert instrument", crate::plugin_menu::items_on_track(s, t, tick, true)),
+        paste,
         PItem::sep(),
         PItem::new("Mute", Cmd::TrackMute(t)).mark(Mark::Check(!on)),
         PItem::new("Solo", Cmd::TrackSolo(t)).mark(Mark::Check(s.playlist.solo.as_ref().is_some_and(|x| x.0 == t))),
@@ -2998,6 +3029,12 @@ fn lane_items(tick: u32) -> Vec<PItem> {
 
 pub fn lane_menu(tick: u32, x: f32, y: f32) -> Popup {
     Popup { x, y, items: lane_items(tick), sub: None, scroll: [0; 2] }
+}
+
+/// Right-click (long-press on touch) on empty playlist grid, with something copied: Paste at the clicked tick
+/// and track.
+fn empty_menu(tick: u32, track: u16, x: f32, y: f32) -> Popup {
+    Popup { x, y, items: vec![PItem::new("Paste", Cmd::PasteAt(tick, track)).key("Ctrl+V")], sub: None, scroll: [0; 2] }
 }
 
 /// Marker `i`'s menu (§7a): the row's items at `tick`, a header "<name> at <bar>:<step>:<tick>", Delete, Rename...,
@@ -3388,9 +3425,13 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 return;
             }
         }
-        // The title strip's icon opens the clip menu (§10).
+        // The title strip's icon opens the clip menu (§10); the clip joins the selection first, so the menu's
+        // Cut / Copy / Duplicate take it.
         let r = g.clip_rect(&c);
         if !right && on_menu_icon(&r, x, y) {
+            if !s.playlist.sel.contains(&ci) {
+                s.playlist.sel = with_groups(s, vec![ci]);
+            }
             s.playlist.popup = Some(clip_menu(s, ci, r.x, r.y + TITLE_H));
             return;
         }
@@ -3429,6 +3470,15 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
 
     if right {
         match tool {
+            // The Select tool's right button (long-press on touch) on empty grid, with something copied:
+            // Paste here, at the clicked tick and track. Without a clipboard it falls through to the
+            // marquee, as before.
+            PlTool::Select if hit.is_none() && !s.playlist.clipboard.is_empty() => {
+                let tick = snap_place(s, &g, tick, alt);
+                s.playlist.popup = Some(empty_menu(tick, track, x, y));
+                app.invalidate();
+                return;
+            }
             PlTool::Select => {}
             PlTool::Zoom => {
                 zoom_toggle(app);
@@ -4612,6 +4662,11 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::Paste => {
             snapshot(s);
             paste(s);
+            None
+        }
+        Cmd::PasteAt(tick, track) => {
+            snapshot(s);
+            paste_at(s, tick, track);
             None
         }
         Cmd::Duplicate => {
