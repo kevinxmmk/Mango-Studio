@@ -500,19 +500,60 @@ pub fn search_folders() -> Vec<PathBuf> {
 }
 
 /// The file of `path`'s name in the first search folder that has one (its name matched without regard to case). A
+/// project unzipped or moved from another computer keeps its samples in a folder of its own (FL's `My Samples`
+/// among them), so after the folder itself its subfolders are looked in too, at most two levels down.
 /// Windows path's name is found off Windows too, where `\` does not separate folders.
 fn by_name(path: &Path) -> Option<PathBuf> {
     let name = path.to_str().map_or(path.file_name(), |p| p.rsplit(['\\', '/']).next().map(std::ffi::OsStr::new))?;
     if name.is_empty() {
         return None;
     }
+    let want = name.to_string_lossy().to_lowercase();
     search_folders().iter().filter(|d| reachable(d)).find_map(|d| {
         let p = d.join(name);
         if p.is_file() {
             return Some(p);
         }
-        match_case(&p).filter(|p| p.is_file())
+        match_case(&p).filter(|p| p.is_file()).or_else(|| by_name_below(d, &want))
     })
+}
+
+/// How deep below a search folder a missing sample is looked for by name.
+const BY_NAME_DEPTH: usize = 2;
+/// How many folders one look through a search folder's subfolders lists, so a huge folder does not stall the load.
+const BY_NAME_FOLDERS: usize = 128;
+
+/// The file named `want` (lower case) in a subfolder of `dir`: the folder itself was already looked at, so its
+/// subfolders, a level down, are where the look starts. Folders reached through a link are not followed, and neither
+/// are hidden ones.
+fn by_name_below(dir: &Path, want: &str) -> Option<PathBuf> {
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|k| k.is_dir()) && !e.file_name().to_string_lossy().starts_with('.') {
+                stack.push((e.path(), 1));
+            }
+        }
+    }
+    let mut listed = 0usize;
+    while let Some((d, depth)) = stack.pop() {
+        if listed >= BY_NAME_FOLDERS {
+            break;
+        }
+        listed += 1;
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if depth < BY_NAME_DEPTH && !e.file_name().to_string_lossy().starts_with('.') {
+                    stack.push((e.path(), depth + 1));
+                }
+            } else if e.path().is_file() && e.file_name().to_string_lossy().to_lowercase() == want {
+                return Some(e.path());
+            }
+        }
+    }
+    None
 }
 
 /// How long the first look at a drive or network share may take before its samples count as missing.
@@ -1025,6 +1066,32 @@ mod tests {
         lib.set_factory_dir(None);
         assert!(lib.get(placeholder).is_none() && lib.failures.iter().any(|(k, _)| k == placeholder), "no folder: not found");
         drop(first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sample a project names is found in a subfolder of a search folder (a project unzipped from another computer
+    /// keeps its samples in a folder of its own), at most two levels down, without regard to case; the top level
+    /// still wins over a subfolder's copy.
+    #[test]
+    fn by_name_looks_in_subfolders() {
+        let root = std::env::temp_dir().join(format!("os_engine_byname_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("My Samples")).unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("My Samples/Kick.wav"), b"").unwrap();
+        std::fs::write(root.join("a/b/Snare.wav"), b"").unwrap();
+        std::fs::write(root.join("a/b/c/Hat.wav"), b"").unwrap();
+        std::fs::write(root.join("Top.wav"), b"").unwrap();
+        set_thread_search_folders(vec![root.clone()]);
+        let lib = SampleLibrary::new(None);
+        let gone = root.join("gone/Kick.wav").to_string_lossy().into_owned();
+        assert_eq!(lib.resolve(&gone), Some(root.join("My Samples").join("Kick.wav")));
+        assert_eq!(lib.resolve("snare.WAV"), Some(root.join("a/b/Snare.wav")));
+        assert_eq!(lib.resolve("Hat.wav"), Some(PathBuf::from("Hat.wav")), "three levels down is not looked in");
+        std::fs::write(root.join("My Samples/Top.wav"), b"").unwrap();
+        assert_eq!(lib.resolve("Top.wav"), Some(root.join("Top.wav")), "the top level still wins");
+        set_thread_search_folders(Vec::new());
         let _ = std::fs::remove_dir_all(&root);
     }
 

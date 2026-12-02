@@ -84,7 +84,8 @@ pub fn import(app: &mut App, zip: PathBuf) {
 type Entry = (usize, PathBuf, u64);
 
 /// Unzips `zip` into a folder beside it named after it (`unzip_into`), else under `fallback`; returns the project file:
-/// the one nearest the top of the zip (then by name). Names that would leave the folder are skipped.
+/// the one nearest the top of the zip (then the largest: a backup or autosave beside the project is the smaller one).
+/// Names that would leave the folder are skipped.
 pub fn unzip(zip: &Path, fallback: Option<&Path>, done: &AtomicU64, total: &AtomicU64) -> Result<PathBuf, String> {
     let mut a = zip::ZipArchive::new(io::BufReader::new(File::open(zip).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
     let mut entries: Vec<Entry> = Vec::new();
@@ -100,7 +101,7 @@ pub fn unzip(zip: &Path, fallback: Option<&Path>, done: &AtomicU64, total: &Atom
     let project = entries
         .iter()
         .filter(|e| is_project(&e.1))
-        .min_by_key(|e| (e.1.components().count(), e.1.to_string_lossy().to_lowercase()))
+        .min_by_key(|e| (e.1.components().count(), std::cmp::Reverse(e.2)))
         .map(|e| e.1.clone())
         .ok_or_else(|| "it holds no FLP project".to_string())?;
     total.store(entries.iter().map(|e| e.2).sum(), Ordering::Relaxed);
@@ -407,6 +408,51 @@ mod tests {
         assert_eq!(unzip(&zip, None, &done, &total).unwrap(), d.join("Song pack (2)").join("Song.flp"));
         make_zip(&d.join("empty.zip"), &[("a.wav", b"a")]);
         assert!(unzip(&d.join("empty.zip"), None, &done, &total).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An FLM-style zip: the project at the top, its samples in a `My Samples` subfolder, and an older project
+    /// nested below. Opening the zip unzips it, opens the top project, and the samples in the subfolder are found
+    /// by name — the case of a project whose samples FLM kept in its own folder.
+    #[test]
+    fn flm_style_zip_opens_with_its_samples() {
+        let d = temp("flm_zip");
+        let wav = crate::missing::tests::wav(441);
+        let mut app = App::new(None);
+        app.state.project = crate::app::default_project();
+        let kick = crate::app::add_channel(&mut app.state.project);
+        let snare = crate::app::add_channel(&mut app.state.project);
+        app.state.project.channels[kick].sample_path =
+            Some("/storage/emulated/0/Android/data/com.imageline.FLM/files/My Samples/Kick.wav".into());
+        app.state.project.channels[snare].sample_path =
+            Some("/storage/emulated/0/Android/data/com.imageline.FLM/files/My Samples/Snare.wav".into());
+        app.state.file = None;
+        app.save_to(d.join("Song.flp"));
+        let flp = std::fs::read(d.join("Song.flp")).unwrap();
+        let zip = d.join("Song.zip");
+        make_zip(&zip, &[("Song.flp", &flp), ("My Samples/Kick.wav", &wav), ("My Samples/Snare.wav", &wav), ("old/Backup.flp", b"old")]);
+        std::fs::remove_file(d.join("Song.flp")).unwrap();
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        let project = unzip(&zip, None, &done, &total).unwrap();
+        assert_eq!(project, d.join("Song").join("Song.flp"));
+        app.open(project);
+        let unzipped = d.join("Song");
+        let resolved = |row: usize| crate::plugins::resolve_sample(app.state.project.channels[row].sample_path.as_deref().unwrap());
+        assert_eq!(resolved(kick), unzipped.join("My Samples/Kick.wav").to_string_lossy());
+        assert_eq!(resolved(snare), unzipped.join("My Samples/Snare.wav").to_string_lossy());
+        assert!(crate::missing::missing_samples(&app.state).is_empty(), "the samples are not missing");
+        os_engine::sample::set_search_folders(Vec::new());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two projects at the top of the zip: the larger one is the one opened.
+    #[test]
+    fn the_largest_project_at_the_top_wins() {
+        let d = temp("bigflp");
+        let zip = d.join("Pack.zip");
+        make_zip(&zip, &[("A.flp", b"small"), ("B.flp", b"a much larger project")]);
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert_eq!(unzip(&zip, None, &done, &total).unwrap(), d.join("Pack").join("B.flp"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
