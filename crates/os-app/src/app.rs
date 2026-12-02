@@ -7029,7 +7029,26 @@ impl App {
                 if matches!(a, Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_))
                     && self.state.history.done() > done
                 {
-                    crate::history::undo(&mut self.state);
+                    // The one exception: the press painted a clip on empty grid and the hold
+                    // is ON that clip. That clip is the long-press's target, not an accident
+                    // to take back — undoing the press's step ("Playlist fill paint clip")
+                    // would delete the held clip and leave the menu with nothing to open on
+                    // (user report 2026-12-02 10:40 WIB: held clip vanished, no menu). Skip
+                    // the undo there, so the clip stays and its menu opens. The exception
+                    // does NOT apply when the clipboard holds something: then the hold is a
+                    // paste — the paint goes, the empty grid's Paste menu opens instead.
+                    // (Clip ids cannot tell a painted clip from a pre-existing one: a fresh
+                    // clip has id 0, like every other unsaved new clip.)
+                    let painted_target = matches!(a, Action::PlaylistArea)
+                        && self.state.playlist.clipboard.is_empty()
+                        && self.state.history.newest_done() == Some("Playlist fill paint clip")
+                        && self.pl_grid.is_some_and(|grid| {
+                            let g = crate::playlist::PGeom::new(&self.state, grid);
+                            crate::playlist::clip_at(&self.state, &g, x, y).is_some()
+                        });
+                    if !painted_target {
+                        crate::history::undo(&mut self.state);
+                    }
                     if matches!(action, Some(Action::PianoNote(_) | Action::PianoGrid)) {
                         action = match self.piano_geom().and_then(|g| crate::piano::note_at(&self.state, &g, x, y)) {
                             Some(i) => Some(Action::PianoNote(i)),
@@ -18897,9 +18916,11 @@ mod tests {
     }
 
     /// A touch long-press on the playlist (not a mouse right-click) opens the clip's menu in any
-    /// tool, and takes back what the press itself did: the Draw tool's press paints a clip on
-    /// empty grid, which the hold must not leave behind. On empty grid with something copied it
-    /// pastes there; a real drag still moves the clip.
+    /// tool. The press's own paint is taken back only when the hold is a paste: with something
+    /// copied, a hold on empty grid pastes there and paints nothing. With nothing copied, the
+    /// clip the press painted is the hold's target — it stays, and its menu opens (taking it
+    /// back deleted the held clip: user report 2026-12-02 10:40 WIB). A real drag still moves
+    /// the clip.
     #[test]
     fn touch_long_press_opens_the_playlist_clip_menu() {
         use crate::playlist as pl;
@@ -18916,28 +18937,34 @@ mod tests {
         assert_eq!(pl::clips(&app.state).len(), 1, "no clip painted by the hold");
         assert_eq!(pl::clips(&app.state)[0], orig, "the clip stays where it was");
         app.state.playlist.popup = None;
-        // Hold on empty grid with nothing copied: nothing painted, no menu.
+        // Hold on empty grid with nothing copied: the clip the press painted stays, and its
+        // menu opens — it is the hold's target, not an accident to take back.
         touch_hold(&mut app, &mut c, empty.0, empty.1);
-        assert!(app.state.playlist.popup.is_none(), "nothing to paste, no menu");
-        assert_eq!(pl::clips(&app.state).len(), 1, "the hold paints nothing");
+        let popup = app.state.playlist.popup.clone().expect("long-press on the painted clip opens its menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state).len(), 2, "the painted clip stays");
+        app.state.playlist.popup = None;
         // Copy the clip, then hold on empty grid: the Paste menu opens, still nothing painted.
+        // (A fresh empty point: the hold above left its painted clip on `empty`.)
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let empty2 = (g.x_of(5.0 * bar as f32 + 10.0), g.y_of(2) + g.rows.clip_h(2) / 2.0);
         app.state.playlist.sel = vec![0];
         pl::run(&mut app, pl::Cmd::Copy);
-        touch_hold(&mut app, &mut c, empty.0, empty.1);
+        touch_hold(&mut app, &mut c, empty2.0, empty2.1);
         let popup = app.state.playlist.popup.clone().expect("long-press on empty grid opens the Paste menu");
         assert_eq!(popup.items.len(), 1, "only Paste");
         assert_eq!(popup.items[0].label, "Paste");
         assert!(popup.items[0].enabled, "something is copied");
-        assert_eq!(pl::clips(&app.state).len(), 1, "the hold still paints nothing");
+        assert_eq!(pl::clips(&app.state).len(), 2, "the hold still paints nothing");
         app.state.playlist.popup = None;
-        // A real drag still moves a clip (and opens no menu): paste a second clip and drag it —
+        // A real drag still moves a clip (and opens no menu): paste a third clip and drag it —
         // dragging the first clip would double-click it (it was pressed above, inside 450 ms)
         // and open the piano roll instead.
-        let bar = 4 * u32::from(app.state.project.ppq);
         pl::run(&mut app, pl::Cmd::PasteAt(4 * bar, 2));
-        assert_eq!(pl::clips(&app.state).len(), 2, "the paste lands");
+        assert_eq!(pl::clips(&app.state).len(), 3, "the paste lands");
         let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
-        let second = pl::clips(&app.state)[1];
+        let second = *pl::clips(&app.state).last().unwrap();
         let body = g.body(&second);
         let (sx, sy) = (body.cx(), body.cy());
         app.touch_press = true;
@@ -18947,7 +18974,7 @@ mod tests {
         app.mouse_move(sx + g.bar_w, sy);
         app.mouse_up();
         assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
-        assert_eq!(pl::clips(&app.state)[1].position, 5 * bar, "one bar later");
+        assert_eq!(pl::clips(&app.state).last().unwrap().position, 5 * bar, "one bar later");
         assert_eq!(pl::clips(&app.state)[0], orig, "the original stays");
     }
 
@@ -19007,6 +19034,203 @@ mod tests {
         touch_hold(&mut app, &mut c, g.x_of(200.0), row(60));
         assert!(app.state.playlist.popup.is_none(), "empty grid in Draw opens no menu");
         assert_eq!(mine(&app), vec![orig], "the press's note is taken back");
+    }
+
+    /// A touch as the Android shell feeds it (`main_body.rs`): the touch layer's synthesized
+    /// events, `touch_right` from its `long_press` flag, `touch_press` on for each batch, a
+    /// repaint between batches as the shell redraws. The phone's UI scale is `k`
+    /// (Poco X3 Pro ~2.5): the touch layer speaks physical px, the app logical ones.
+    fn feed_shell(app: &mut App, touch: &mut crate::touch_mouse::TouchMouse, t: winit::event::Touch, k: f64) {
+        use winit::event::{ElementState, MouseButton, WindowEvent};
+        let events = touch.event(t);
+        if touch.long_press {
+            app.touch_right = true;
+        }
+        app.touch_press = true;
+        for e in events {
+            match e {
+                WindowEvent::CursorMoved { position, .. } => {
+                    app.mouse_move((position.x / k) as f32, (position.y / k) as f32);
+                }
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => app.mouse_down(),
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => app.mouse_up(),
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => app.mouse_down_right(),
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => app.mouse_up(),
+                _ => {}
+            }
+        }
+        app.touch_press = false;
+    }
+
+    /// Hold a finger on the playlist clip the shell's way: press, then `jitter` moved
+    /// events `every` apart (physical-px offsets from the press, as the touch layer sees
+    /// them), the app's tick running between them as on the phone, then lift. Real time:
+    /// the touch layer's 550 ms hold is wall-clock, so the hold really lasts.
+    fn hold_clip_shell(app: &mut App, c: &mut Canvas, x: f64, y: f64, jitter: &[(f64, f64)], every: std::time::Duration) {
+        use crate::touch_mouse::TouchMouse;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{Touch, TouchPhase};
+        let k = 2.5f64;
+        let mut touch = TouchMouse::default();
+        let at = |p: (f64, f64), phase: TouchPhase| Touch { device_id: winit::event::DeviceId::dummy(), phase, location: PhysicalPosition::new(p.0, p.1), force: None, id: 1 };
+        feed_shell(app, &mut touch, at((x, y), TouchPhase::Started), k);
+        frame(app, c, None);
+        for &(jx, jy) in jitter {
+            std::thread::sleep(every);
+            feed_shell(app, &mut touch, at((x + jx, y + jy), TouchPhase::Moved), k);
+            app.hold_tick(std::time::Instant::now());
+            frame(app, c, None);
+        }
+        let (lx, ly) = jitter.last().copied().unwrap_or((0.0, 0.0));
+        feed_shell(app, &mut touch, at((x + lx, y + ly), TouchPhase::Ended), k);
+        frame(app, c, None);
+    }
+
+    /// The user's report (v0.13.13, 10:40 WIB): holding a playlist clip makes the clip
+    /// disappear and no menu appears. Fed the shell's way — through the touch layer, in
+    /// real time, with a repaint between batches — a still hold must open the clip menu
+    /// and leave the clip where it was.
+    #[test]
+    fn touch_hold_through_the_shell_opens_the_playlist_clip_menu() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let orig = pl::clips(&app.state)[0];
+        // Still for 600 ms: twelve 50 ms steps without a move.
+        hold_clip_shell(&mut app, &mut c, f64::from(on_clip.0) * 2.5, f64::from(on_clip.1) * 2.5, &[(0.0, 0.0); 12], std::time::Duration::from_millis(50));
+        let popup = app.state.playlist.popup.clone().expect("a still hold opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state), vec![orig], "the clip stays");
+    }
+
+    /// A real finger wobbles while it holds: small moves under the touch layer's slop must
+    /// not cancel the hold, and the clip must survive the wobble.
+    #[test]
+    fn touch_hold_with_a_wobble_still_opens_the_playlist_clip_menu() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let orig = pl::clips(&app.state)[0];
+        // A slow drift of a few physical px, back and forth, never more than 10 px from the
+        // press: well under the touch layer's 32 px slop.
+        let jitter = [(2.0, 1.0), (4.0, -1.0), (6.0, 2.0), (8.0, 0.0), (9.0, -2.0), (7.0, 1.0), (5.0, 0.0), (3.0, 2.0), (4.0, -1.0), (6.0, 1.0), (5.0, 0.0), (4.0, -1.0)];
+        hold_clip_shell(&mut app, &mut c, f64::from(on_clip.0) * 2.5, f64::from(on_clip.1) * 2.5, &jitter, std::time::Duration::from_millis(50));
+        let popup = app.state.playlist.popup.clone().expect("a wobbling hold opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state).len(), 1, "one clip left");
+        assert_eq!(pl::clips(&app.state)[0], orig, "the clip stays where it was");
+    }
+
+    /// With Click-and-hold on, a hold past 750 ms picks up a copy of the clip; the
+    /// long-press menu must still open on the original, and the copy must not survive the
+    /// hold's undo.
+    #[test]
+    fn touch_hold_with_click_and_hold_on_still_opens_the_menu() {
+        use crate::playlist as pl;
+        use crate::prefs::{set_check, CLICK_AND_HOLD};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        set_check(&CLICK_AND_HOLD, true);
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let orig = pl::clips(&app.state)[0];
+        // 800 ms: sixteen 50 ms steps; the copy is picked up at 750 ms.
+        hold_clip_shell(&mut app, &mut c, f64::from(on_clip.0) * 2.5, f64::from(on_clip.1) * 2.5, &[(0.0, 0.0); 16], std::time::Duration::from_millis(50));
+        set_check(&CLICK_AND_HOLD, false);
+        let popup = app.state.playlist.popup.clone().expect("a hold with click-and-hold on opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state), vec![orig], "the original stays, the copy goes");
+    }
+
+    /// The same press that paints a clip, held on: the press puts a clip on empty grid and
+    /// the finger stays down. The hold's undo must not eat the clip the press just made —
+    /// a long-press on a clip opens its menu and the clip stays, whichever press made it.
+    #[test]
+    fn touch_hold_on_a_clip_the_same_press_painted() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
+        assert_eq!(pl::clips(&app.state).len(), 1, "one clip before");
+        // Press on empty grid (paints a clip) and hold still for 600 ms, then lift.
+        hold_clip_shell(&mut app, &mut c, f64::from(empty.0) * 2.5, f64::from(empty.1) * 2.5, &[(0.0, 0.0); 12], std::time::Duration::from_millis(50));
+        assert_eq!(pl::clips(&app.state).len(), 2, "the painted clip stays");
+        let popup = app.state.playlist.popup.clone().expect("a hold on the painted clip opens its menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+    }
+
+    /// A clip placed by one tap, then held by the next press: the clip is new (its creation
+    /// is the top undo step) but the hold is a fresh press on it, so the menu must open and
+    /// the clip must stay.
+    #[test]
+    fn touch_hold_on_a_just_placed_clip() {
+        use crate::playlist as pl;
+        use crate::touch_mouse::TouchMouse;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{Touch, TouchPhase};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
+        let k = 2.5f64;
+        let (ex, ey) = (f64::from(empty.0) * k, f64::from(empty.1) * k);
+        // A quick tap on empty grid places the clip (too short for a right-click).
+        let mut touch = TouchMouse::default();
+        let at = |p: (f64, f64), phase: TouchPhase| Touch { device_id: winit::event::DeviceId::dummy(), phase, location: PhysicalPosition::new(p.0, p.1), force: None, id: 1 };
+        feed_shell(&mut app, &mut touch, at((ex, ey), TouchPhase::Started), k);
+        frame(&mut app, &mut c, None);
+        feed_shell(&mut app, &mut touch, at((ex, ey), TouchPhase::Ended), k);
+        frame(&mut app, &mut c, None);
+        assert_eq!(pl::clips(&app.state).len(), 2, "the tap placed a clip");
+        assert!(app.state.playlist.popup.is_none(), "a quick tap opens no menu");
+        let placed = pl::clips(&app.state)[1];
+        // Now hold the clip that was just placed.
+        hold_clip_shell(&mut app, &mut c, ex, ey, &[(0.0, 0.0); 12], std::time::Duration::from_millis(50));
+        let popup = app.state.playlist.popup.clone().expect("a hold on the just-placed clip opens its menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state).len(), 2, "both clips stay");
+        assert!(pl::clips(&app.state).contains(&placed), "the placed clip stays");
+    }
+
+    /// A short hold is not a long-press: under 550 ms the finger's lift synthesizes no
+    /// right-click, so no menu — but the clip must still be there afterwards.
+    #[test]
+    fn touch_hold_shorter_than_the_hold_time_opens_no_menu_but_keeps_the_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let orig = pl::clips(&app.state)[0];
+        // 100 ms: two 50 ms steps. Kept well under the 550 ms hold time on purpose — each
+        // step repaints, and a repaint under load stretches the wall-clock hold; the 300 ms
+        // version of this test flaked in the full suite when the hold crossed 550 ms.
+        hold_clip_shell(&mut app, &mut c, f64::from(on_clip.0) * 2.5, f64::from(on_clip.1) * 2.5, &[(0.0, 0.0); 2], std::time::Duration::from_millis(50));
+        assert!(app.state.playlist.popup.is_none(), "a 100 ms hold opens no menu");
+        assert_eq!(pl::clips(&app.state), vec![orig], "the clip stays");
+    }
+
+    /// A hold that wobbles up to 20 physical px is still a hold: the slop is 32 px (~8 dp),
+    /// so a finger's tremble does not cancel the menu — the clip stays where it was.
+    #[test]
+    fn touch_hold_with_a_20px_wobble_still_opens_the_menu() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let orig = pl::clips(&app.state)[0];
+        // A steady drift to 20 physical px past the press: inside the 32 px slop.
+        let jitter = [(3.0, 0.0), (6.0, 0.0), (9.0, 0.0), (12.0, 0.0), (15.0, 0.0), (18.0, 0.0), (20.0, 0.0), (20.0, 0.0), (20.0, 0.0), (20.0, 0.0), (20.0, 0.0), (20.0, 0.0)];
+        hold_clip_shell(&mut app, &mut c, f64::from(on_clip.0) * 2.5, f64::from(on_clip.1) * 2.5, &jitter, std::time::Duration::from_millis(50));
+        let popup = app.state.playlist.popup.clone().expect("a 20 px wobble still opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state), vec![orig], "the clip stays where it was");
+    }
+
+    /// A hold that drifts past the touch layer's slop is a drag, not a hold: no menu —
+    /// but the clip must survive, only moved, never deleted.
+    #[test]
+    fn touch_hold_past_the_slop_is_a_drag_and_keeps_the_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        // A steady drift to 45 physical px past the press: past the 32 px slop.
+        let jitter = [(5.0, 0.0), (10.0, 0.0), (15.0, 0.0), (20.0, 0.0), (25.0, 0.0), (30.0, 0.0), (35.0, 0.0), (40.0, 0.0), (45.0, 0.0), (45.0, 0.0), (45.0, 0.0), (45.0, 0.0)];
+        hold_clip_shell(&mut app, &mut c, f64::from(on_clip.0) * 2.5, f64::from(on_clip.1) * 2.5, &jitter, std::time::Duration::from_millis(50));
+        assert!(app.state.playlist.popup.is_none(), "past the slop, no menu");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the clip survives a drift");
     }
 
     /// Ctrl+B with a time selection (spec: ui/piano-roll.md §9, §10): the copies move by the range's length, keeping

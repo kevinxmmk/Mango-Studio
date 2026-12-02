@@ -19,8 +19,10 @@ use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 
 /// A finger held still this long is a right click.
 const HOLD: Duration = Duration::from_millis(550);
-/// A finger that travelled this far is a drag, not a hold (physical px).
-const SLOP: f64 = 15.0;
+/// A finger that travelled this far is a drag, not a hold (physical px): ~8 dp at 400 dpi,
+/// Android's own touch slop. 15 px (~1 mm) was far too tight — a finger held still for 550 ms
+/// wobbles more than that, so real holds were cancelled and no menu ever opened.
+const SLOP: f64 = 32.0;
 /// Fingers closer than this are not a pinch (physical px): their spread is noise, not a zoom.
 const PINCH_MIN: f64 = 2.0;
 
@@ -303,5 +305,31 @@ mod tests {
         let ev = t.event(touch(3, TouchPhase::Moved, 310.0, 100.0));
         assert!(ev.is_empty());
         assert!(t.take_pinch().is_none());
+    }
+
+    /// A finger that wobbles up to ~25 px during a 600 ms hold still long-presses: the
+    /// slop is 32 px (~8 dp), so a real finger's tremble does not cancel the hold.
+    #[test]
+    fn a_wobble_inside_the_slop_still_long_presses() {
+        let mut t = TouchMouse::default();
+        t.event(touch(1, TouchPhase::Started, 100.0, 100.0));
+        t.event(touch(1, TouchPhase::Moved, 125.0, 100.0));
+        std::thread::sleep(Duration::from_millis(600));
+        let ev = t.event(touch(1, TouchPhase::Ended, 125.0, 100.0));
+        assert_eq!(ev.len(), 3, "release, then a right click");
+        assert!(t.long_press);
+    }
+
+    /// A finger that drifts past the 32 px slop is a drag: no long-press on lift, however
+    /// long it was down.
+    #[test]
+    fn a_drift_past_the_slop_is_not_a_long_press() {
+        let mut t = TouchMouse::default();
+        t.event(touch(1, TouchPhase::Started, 100.0, 100.0));
+        t.event(touch(1, TouchPhase::Moved, 140.0, 100.0));
+        std::thread::sleep(Duration::from_millis(600));
+        let ev = t.event(touch(1, TouchPhase::Ended, 140.0, 100.0));
+        assert_eq!(ev.len(), 1, "just a release");
+        assert!(!t.long_press);
     }
 }
