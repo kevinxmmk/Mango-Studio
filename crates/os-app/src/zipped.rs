@@ -438,8 +438,8 @@ mod tests {
         app.open(project);
         let unzipped = d.join("Song");
         let resolved = |row: usize| crate::plugins::resolve_sample(app.state.project.channels[row].sample_path.as_deref().unwrap());
-        assert_eq!(resolved(kick), unzipped.join("My Samples/Kick.wav").to_string_lossy());
-        assert_eq!(resolved(snare), unzipped.join("My Samples/Snare.wav").to_string_lossy());
+        assert_eq!(resolved(kick), unzipped.join("My Samples").join("Kick.wav").to_string_lossy());
+        assert_eq!(resolved(snare), unzipped.join("My Samples").join("Snare.wav").to_string_lossy());
         assert!(crate::missing::missing_samples(&app.state).is_empty(), "the samples are not missing");
         os_engine::sample::set_search_folders(Vec::new());
         let _ = std::fs::remove_dir_all(&d);
