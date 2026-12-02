@@ -22,7 +22,9 @@ const HOLD: Duration = Duration::from_millis(550);
 /// A finger that travelled this far is a drag, not a hold (physical px): ~8 dp at 400 dpi,
 /// Android's own touch slop. 15 px (~1 mm) was far too tight — a finger held still for 550 ms
 /// wobbles more than that, so real holds were cancelled and no menu ever opened.
-const SLOP: f64 = 32.0;
+/// The playlist's tap-vs-drag (a tap paints nothing) uses the same distance, in logical px
+/// (`App::touch_slop`), so a hold never paints a clip either.
+pub(crate) const SLOP: f64 = 32.0;
 /// Fingers closer than this are not a pinch (physical px): their spread is noise, not a zoom.
 const PINCH_MIN: f64 = 2.0;
 

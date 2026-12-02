@@ -371,6 +371,9 @@ pub enum Action {
     PlPopupSub(usize),
     /// A row of a submenu's own submenu (the piano roll ▸ menu goes three levels deep).
     PlPopupSub2(usize),
+    /// A button of the playlist's tap action bar (FL Studio Mobile style): Copy, Delete,
+    /// Snap, Edit, More... — the touch alternative to the long-press clip menu.
+    ClipBar(crate::playlist::ClipBarAct),
     /// Channel rack title bar (spec: ui/channel-rack.md §7): options ▸, display filter combo, name-width dots,
     /// speaker (play / pause pattern), pattern length box, loop mode, graph editor; per-row loop boxes (§15),
     /// graph editor area and tabs (§14), Advanced fill dialog (§22).
@@ -4708,6 +4711,14 @@ impl App {
         self.pl_grid
     }
 
+    /// The touch slop in logical pixels: how far a finger may travel and still be a tap, not
+    /// a drag — the touch layer's 32 physical px (`touch_mouse::SLOP`) at the canvas scale
+    /// (Poco X3 Pro ~2.75 → ~11.6 px; tests at scale 1.0 → 32 px). The playlist's tap-vs-drag
+    /// uses this so a hold, whose wobble stays inside the slop, never paints a clip.
+    pub(crate) fn touch_slop(&self) -> f32 {
+        (crate::touch_mouse::SLOP as f32) / self.px_scale.max(1.0)
+    }
+
     /// The playlist takes the editing keys: it is shown and above the piano roll (or the piano roll is hidden),
     /// or its text box is open.
     pub fn pl_focus(&self) -> bool {
@@ -6395,6 +6406,7 @@ impl App {
                     | Action::PlPickTab(_)
                     | Action::PlPickAdd
                     | Action::PlPopup(_)
+                    | Action::ClipBar(_)
                     | Action::RackSpeaker
                     | Action::RackLoop
                     | Action::RackGraph
@@ -6454,6 +6466,12 @@ impl App {
         self.pressed = action.clone();
         self.armed = None;
         self.armed_right = None;
+        // The tap action bar is transient: any press but one on its own buttons closes it
+        // (a press on a clip reopens it on the release, if it was a tap; a press on empty
+        // grid leaves it closed).
+        if !matches!(action, Some(Action::ClipBar(_))) {
+            self.state.playlist.clip_bar = None;
+        }
         // A touch press on a grid may become a long-press: remember what it hit and the undo
         // depth before it, so `mouse_down_right` can take back what the press did. A mouse
         // press leaves no mark.
@@ -7013,6 +7031,9 @@ impl App {
         // plain mouse right-click never inherits it.
         let touch_right = std::mem::take(&mut self.touch_right);
         self.close_song_info();
+        // A right press opens the long-press menu (or the tool's own behaviour): the tap
+        // bar goes, it never shares the screen with a menu.
+        self.state.playlist.clip_bar = None;
         if crate::typein::is_open(&self.state) || crate::remote::is_open(&self.state) || self.modal_open() {
             return;
         }
@@ -7029,26 +7050,15 @@ impl App {
                 if matches!(a, Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_))
                     && self.state.history.done() > done
                 {
-                    // The one exception: the press painted a clip on empty grid and the hold
-                    // is ON that clip. That clip is the long-press's target, not an accident
-                    // to take back — undoing the press's step ("Playlist fill paint clip")
-                    // would delete the held clip and leave the menu with nothing to open on
-                    // (user report 2026-12-02 10:40 WIB: held clip vanished, no menu). Skip
-                    // the undo there, so the clip stays and its menu opens. The exception
-                    // does NOT apply when the clipboard holds something: then the hold is a
-                    // paste — the paint goes, the empty grid's Paste menu opens instead.
-                    // (Clip ids cannot tell a painted clip from a pre-existing one: a fresh
-                    // clip has id 0, like every other unsaved new clip.)
-                    let painted_target = matches!(a, Action::PlaylistArea)
-                        && self.state.playlist.clipboard.is_empty()
-                        && self.state.history.newest_done() == Some("Playlist fill paint clip")
-                        && self.pl_grid.is_some_and(|grid| {
-                            let g = crate::playlist::PGeom::new(&self.state, grid);
-                            crate::playlist::clip_at(&self.state, &g, x, y).is_some()
-                        });
-                    if !painted_target {
-                        crate::history::undo(&mut self.state);
-                    }
+                    // The press's own step goes, unconditionally (v0.13.13). The v0.13.17
+                    // exception — spare the step when the press painted the hold's target
+                    // clip — is gone: a touch press on empty grid paints nothing until the
+                    // finger actually drags (tap-vs-drag), so a hold on empty grid never
+                    // has a painted clip to protect; with an empty clipboard it opens no
+                    // menu at all (user refinement 2026-12-02 17:48 WIB). With something
+                    // copied the hold is still a paste: the paint goes, the empty grid's
+                    // Paste menu opens instead.
+                    crate::history::undo(&mut self.state);
                     if matches!(action, Some(Action::PianoNote(_) | Action::PianoGrid)) {
                         action = match self.piano_geom().and_then(|g| crate::piano::note_at(&self.state, &g, x, y)) {
                             Some(i) => Some(Action::PianoNote(i)),
@@ -7300,6 +7310,120 @@ impl App {
         self.invalidate();
     }
 
+    /// What a playlist drag's lift was, if it ended a touch tap: an unmoved tap on a
+    /// clip opens the action bar for it; an unmoved tap on empty grid opens the New
+    /// Clip / Paste menu, but only when something is copied. A drag, a mouse click,
+    /// and a long-press's lift are not taps.
+    fn playlist_tap(&self, d: &crate::playlist::PlDrag) -> Option<crate::playlist::PlTap> {
+        use crate::playlist as pl;
+        // A finger's lift only: the shell sets `touch_press` for the lift's batch, and
+        // `touch_right` is already set when the lift belongs to a long-press.
+        if !self.touch_press || self.touch_right {
+            return None;
+        }
+        let (x, y) = self.mouse;
+        match d {
+            pl::PlDrag::Move { orig, fresh: false, .. } => {
+                // The clip(s) did not move: a tap, not a drag. The pressed clip is
+                // first in `orig` (`press_grid` puts it there).
+                let same = orig.iter().all(|(i, o)| pl::clips(&self.state).get(*i) == Some(o));
+                same.then(|| orig.first().map(|&(i, _)| pl::PlTap::Clip(i))).flatten()
+            }
+            // A tap on empty grid: the press painted nothing (that waits for a drag).
+            pl::PlDrag::PaintPending { .. } => self.empty_tap(),
+            pl::PlDrag::Marquee { x0, y0, .. } => {
+                // A tap with the Select tool: no marquee was drawn.
+                if (x - x0).abs().max((y - y0).abs()) < self.touch_slop() {
+                    self.empty_tap()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The empty-grid tap's menu spot, when something is copied: the tick and track
+    /// under the lift. Nothing when the clipboard is empty — a tap on empty grid then
+    /// only closes the bar.
+    fn empty_tap(&self) -> Option<crate::playlist::PlTap> {
+        if self.state.playlist.clipboard.is_empty() {
+            return None;
+        }
+        let grid = self.pl_grid?;
+        let g = crate::playlist::PGeom::new(&self.state, grid);
+        let (x, y) = self.mouse;
+        Some(crate::playlist::PlTap::Empty { tick: crate::playlist::snap_place(&self.state, &g, g.tick_at(x).max(0.0), self.alt), track: g.track_at(y) })
+    }
+
+    /// Act on a playlist tap: open the bar for a clip, or the New Clip / Paste menu
+    /// on empty grid.
+    fn playlist_tap_act(&mut self, tap: crate::playlist::PlTap) {
+        use crate::playlist as pl;
+        match tap {
+            pl::PlTap::Clip(i) => {
+                if let Some(c) = pl::clips(&self.state).get(i).copied() {
+                    // The clip joins the selection first, so the bar's Copy takes it
+                    // (as the long-press menu does in `playlist_long_press`).
+                    self.state.playlist.sel = pl::with_groups(&self.state, vec![i]);
+                    self.state.playlist.clip_bar = Some(pl::ClipBar { index: i, clip: c });
+                }
+            }
+            pl::PlTap::Empty { tick, track } => {
+                let (x, y) = self.mouse;
+                self.state.playlist.popup = Some(pl::empty_menu(tick, track, x, y));
+            }
+        }
+        self.invalidate();
+    }
+
+    /// A tap on one of the playlist's tap-action-bar buttons (FL Studio Mobile's
+    /// pattern: tap a clip once, its bar appears above it).
+    fn clip_bar_act(&mut self, act: crate::playlist::ClipBarAct) {
+        use crate::playlist as pl;
+        let Some(bar) = self.state.playlist.clip_bar else { return };
+        // The stored clip must still be the clip at that index (it may have moved or
+        // been deleted since the bar opened): a stale bar does nothing.
+        let Some(c) = pl::clips(&self.state).get(bar.index).copied().filter(|c| *c == bar.clip) else {
+            self.state.playlist.clip_bar = None;
+            return;
+        };
+        match act {
+            pl::ClipBarAct::Copy => {
+                // Copy takes the selection, so the bar's clip is selected first (as the
+                // long-press menu does). The bar stays: the next tap is usually on empty
+                // grid, to paste it.
+                self.state.playlist.sel = pl::with_groups(&self.state, vec![bar.index]);
+                self.state.message = pl::run(self, pl::Cmd::Copy);
+            }
+            pl::ClipBarAct::Delete => {
+                self.state.playlist.sel = pl::with_groups(&self.state, vec![bar.index]);
+                self.state.message = pl::run(self, pl::Cmd::ClipDelete(bar.index));
+                self.state.playlist.clip_bar = None;
+            }
+            pl::ClipBarAct::Snap => {
+                // No per-clip snap in the model: the bar's Snap toggles the global snap
+                // (the magnet icon's / Backspace's `snap::toggle`), and the bar stays
+                // for more taps. The toggle's message shows in the hint bar.
+                self.state.message = Some(crate::snap::toggle(&mut self.state));
+            }
+            pl::ClipBarAct::Edit => {
+                self.state.playlist.clip_bar = None;
+                self.state.message = match c.source {
+                    os_model::ClipSource::Pattern(_) => pl::run(self, pl::Cmd::ClipEditSource(bar.index)),
+                    os_model::ClipSource::Channel(_) => pl::run(self, pl::Cmd::PitchCorrect(bar.index)),
+                };
+            }
+            pl::ClipBarAct::More => {
+                self.state.playlist.clip_bar = None;
+                let (x, y) = self.mouse;
+                self.state.playlist.sel = pl::with_groups(&self.state, vec![bar.index]);
+                self.state.playlist.popup = Some(pl::clip_menu(&self.state, bar.index, x, y));
+            }
+        }
+        self.invalidate();
+    }
+
     pub fn mouse_up(&mut self) {
         self.hold = None;
         self.shift_clone = false;
@@ -7365,8 +7489,15 @@ impl App {
         }
         if let Some(Drag::Pl(d)) = self.drag.clone() {
             self.drag = None;
+            // A touch tap (a finger's lift, not a long-press's): the press did its work on
+            // the way down, and the lift says whether it was a tap. Decided before
+            // `drag_end` (which settles the undo step), acted on after it.
+            let tap = self.playlist_tap(&d);
             if let Some(g) = self.pl_grid {
                 crate::playlist::drag_end(self, d, g);
+            }
+            if let Some(tap) = tap {
+                self.playlist_tap_act(tap);
             }
             return self.invalidate();
         }
@@ -8915,6 +9046,9 @@ impl App {
                     }
                 }
             }
+            Action::ClipBar(act) => {
+                self.clip_bar_act(act);
+            }
             Action::PlPopup(i) => {
                 let Some(p) = self.state.playlist.popup.as_mut() else { return true };
                 let Some(item) = p.items.get(i).cloned() else { return true };
@@ -8975,6 +9109,12 @@ impl App {
         if matches!(a, Action::PlPopup(_) | Action::PlPopupSub(_) | Action::PlPopupSub2(_)) && self.state.playlist.popup.is_none() && self.state.menu_sub.take().is_some() {
             self.state.menu_open = None;
         }
+        // A pick in the playlist's menu closes the tap bar too: it hid behind the menu
+        // while the menu was open, and without this it would pop back up once the menu
+        // closed.
+        if matches!(a, Action::PlPopup(_) | Action::PlPopupSub(_) | Action::PlPopupSub2(_)) {
+            self.state.playlist.clip_bar = None;
+        }
         self.invalidate();
         true
     }
@@ -9023,6 +9163,8 @@ impl App {
         let s = &mut self.state;
         match a {
             Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
+            // The tap action bar: handled in `playlist_act` before this match.
+            Action::ClipBar(_) => {}
             Action::PianoTool(t) => {
                 s.piano.tool = t;
                 s.piano.overlay = None;
@@ -18896,6 +19038,26 @@ mod tests {
         app.mouse_up();
     }
 
+    /// A finger's tap as the touch layer feeds it: the press batch, then the lift batch,
+    /// `touch_press` on for each (as the shell sets it), with a frame between them.
+    fn touch_tap(app: &mut App, c: &mut Canvas, x: f32, y: f32) {
+        app.touch_press = true;
+        app.mouse_move(x, y);
+        app.mouse_down();
+        frame(app, c, None);
+        app.touch_press = true;
+        app.mouse_up();
+        frame(app, c, None);
+    }
+
+    /// Tap one of the action bar's buttons: the bar paints its hits in a frame, then a
+    /// plain click on the button's centre.
+    fn click_clip_bar(app: &mut App, c: &mut Canvas, act: crate::playlist::ClipBarAct) {
+        frame(app, c, None);
+        let r = hit_rect(app, &Action::ClipBar(act));
+        click(app, c, r);
+    }
+
     /// The playlist in front with one pattern clip on track 1 at bar 2 (Draw is the default
     /// tool): the clip's body centre, and an empty-grid point on track 3 at bar 2.
     fn playlist_hold_app(c: &mut Canvas) -> (App, (f32, f32), (f32, f32)) {
@@ -18916,11 +19078,9 @@ mod tests {
     }
 
     /// A touch long-press on the playlist (not a mouse right-click) opens the clip's menu in any
-    /// tool. The press's own paint is taken back only when the hold is a paste: with something
-    /// copied, a hold on empty grid pastes there and paints nothing. With nothing copied, the
-    /// clip the press painted is the hold's target — it stays, and its menu opens (taking it
-    /// back deleted the held clip: user report 2026-12-02 10:40 WIB). A real drag still moves
-    /// the clip.
+    /// tool. A hold on empty grid paints nothing (v0.13.18: a tap never paints a clip — only a
+    /// drag does): with nothing copied it opens no menu at all; with something copied it opens
+    /// the New Clip / Paste menu. A real drag still moves the clip.
     #[test]
     fn touch_long_press_opens_the_playlist_clip_menu() {
         use crate::playlist as pl;
@@ -18937,32 +19097,30 @@ mod tests {
         assert_eq!(pl::clips(&app.state).len(), 1, "no clip painted by the hold");
         assert_eq!(pl::clips(&app.state)[0], orig, "the clip stays where it was");
         app.state.playlist.popup = None;
-        // Hold on empty grid with nothing copied: the clip the press painted stays, and its
-        // menu opens — it is the hold's target, not an accident to take back.
+        // Hold on empty grid with nothing copied: the press paints nothing, and no menu
+        // opens (the tap never paints a clip — only a drag does).
         touch_hold(&mut app, &mut c, empty.0, empty.1);
-        let popup = app.state.playlist.popup.clone().expect("long-press on the painted clip opens its menu");
-        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
-        assert_eq!(pl::clips(&app.state).len(), 2, "the painted clip stays");
-        app.state.playlist.popup = None;
-        // Copy the clip, then hold on empty grid: the Paste menu opens, still nothing painted.
-        // (A fresh empty point: the hold above left its painted clip on `empty`.)
+        assert!(app.state.playlist.popup.is_none(), "a hold on empty grid with an empty clipboard opens no menu");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the hold paints nothing");
+        // Copy the clip, then hold on empty grid: the New Clip / Paste menu opens, still nothing painted.
         let bar = 4 * u32::from(app.state.project.ppq);
         let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
         let empty2 = (g.x_of(5.0 * bar as f32 + 10.0), g.y_of(2) + g.rows.clip_h(2) / 2.0);
         app.state.playlist.sel = vec![0];
         pl::run(&mut app, pl::Cmd::Copy);
         touch_hold(&mut app, &mut c, empty2.0, empty2.1);
-        let popup = app.state.playlist.popup.clone().expect("long-press on empty grid opens the Paste menu");
-        assert_eq!(popup.items.len(), 1, "only Paste");
-        assert_eq!(popup.items[0].label, "Paste");
-        assert!(popup.items[0].enabled, "something is copied");
-        assert_eq!(pl::clips(&app.state).len(), 2, "the hold still paints nothing");
+        let popup = app.state.playlist.popup.clone().expect("long-press on empty grid opens the New Clip / Paste menu");
+        assert_eq!(popup.items.len(), 2, "New Clip and Paste");
+        assert_eq!(popup.items[0].label, "New Clip");
+        assert_eq!(popup.items[1].label, "Paste");
+        assert!(popup.items[1].enabled, "something is copied");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the hold still paints nothing");
         app.state.playlist.popup = None;
-        // A real drag still moves a clip (and opens no menu): paste a third clip and drag it —
+        // A real drag still moves a clip (and opens no menu): paste a second clip and drag it —
         // dragging the first clip would double-click it (it was pressed above, inside 450 ms)
         // and open the piano roll instead.
         pl::run(&mut app, pl::Cmd::PasteAt(4 * bar, 2));
-        assert_eq!(pl::clips(&app.state).len(), 3, "the paste lands");
+        assert_eq!(pl::clips(&app.state).len(), 2, "the paste lands");
         let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
         let second = *pl::clips(&app.state).last().unwrap();
         let body = g.body(&second);
@@ -19140,23 +19298,23 @@ mod tests {
         assert_eq!(pl::clips(&app.state), vec![orig], "the original stays, the copy goes");
     }
 
-    /// The same press that paints a clip, held on: the press puts a clip on empty grid and
-    /// the finger stays down. The hold's undo must not eat the clip the press just made —
-    /// a long-press on a clip opens its menu and the clip stays, whichever press made it.
+    /// A hold on empty grid paints nothing and opens no menu when the clipboard is empty
+    /// (v0.13.18: a tap never paints a clip — only a drag does — so a hold on empty grid
+    /// has no painted clip to be its target).
     #[test]
-    fn touch_hold_on_a_clip_the_same_press_painted() {
+    fn touch_hold_on_empty_grid_paints_nothing_and_opens_no_menu() {
         use crate::playlist as pl;
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
         assert_eq!(pl::clips(&app.state).len(), 1, "one clip before");
-        // Press on empty grid (paints a clip) and hold still for 600 ms, then lift.
+        // Press on empty grid and hold still for 600 ms, then lift.
         hold_clip_shell(&mut app, &mut c, f64::from(empty.0) * 2.5, f64::from(empty.1) * 2.5, &[(0.0, 0.0); 12], std::time::Duration::from_millis(50));
-        assert_eq!(pl::clips(&app.state).len(), 2, "the painted clip stays");
-        let popup = app.state.playlist.popup.clone().expect("a hold on the painted clip opens its menu");
-        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the hold paints nothing");
+        assert!(app.state.playlist.popup.is_none(), "no menu on empty grid with an empty clipboard");
     }
 
-    /// A clip placed by one tap, then held by the next press: the clip is new (its creation
+    /// A quick tap on empty grid no longer places a clip (v0.13.18: only a drag paints).
+    /// A clip placed by a drag, then held by the next press: the clip is new (its creation
     /// is the top undo step) but the hold is a fresh press on it, so the menu must open and
     /// the clip must stay.
     #[test]
@@ -19169,22 +19327,328 @@ mod tests {
         let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
         let k = 2.5f64;
         let (ex, ey) = (f64::from(empty.0) * k, f64::from(empty.1) * k);
-        // A quick tap on empty grid places the clip (too short for a right-click).
+        // A quick tap on empty grid places nothing (too short for a right-click, and a tap
+        // never paints).
         let mut touch = TouchMouse::default();
         let at = |p: (f64, f64), phase: TouchPhase| Touch { device_id: winit::event::DeviceId::dummy(), phase, location: PhysicalPosition::new(p.0, p.1), force: None, id: 1 };
         feed_shell(&mut app, &mut touch, at((ex, ey), TouchPhase::Started), k);
         frame(&mut app, &mut c, None);
         feed_shell(&mut app, &mut touch, at((ex, ey), TouchPhase::Ended), k);
         frame(&mut app, &mut c, None);
-        assert_eq!(pl::clips(&app.state).len(), 2, "the tap placed a clip");
+        assert_eq!(pl::clips(&app.state).len(), 1, "a tap places no clip");
         assert!(app.state.playlist.popup.is_none(), "a quick tap opens no menu");
+        assert!(app.state.playlist.clip_bar.is_none(), "a tap on empty grid opens no bar");
+        // Place the clip with a drag instead: press, move a bar, lift.
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.touch_press = true;
+        app.mouse_move(empty.0, empty.1);
+        app.mouse_down();
+        app.touch_press = false;
+        app.mouse_move(empty.0 + g.bar_w, empty.1);
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(pl::clips(&app.state).len(), 2, "the drag placed a clip");
+        assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
         let placed = pl::clips(&app.state)[1];
         // Now hold the clip that was just placed.
-        hold_clip_shell(&mut app, &mut c, ex, ey, &[(0.0, 0.0); 12], std::time::Duration::from_millis(50));
+        let body = g.body(&placed);
+        hold_clip_shell(&mut app, &mut c, f64::from(body.cx()) * k, f64::from(body.cy()) * k, &[(0.0, 0.0); 12], std::time::Duration::from_millis(50));
         let popup = app.state.playlist.popup.clone().expect("a hold on the just-placed clip opens its menu");
         assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
         assert_eq!(pl::clips(&app.state).len(), 2, "both clips stay");
         assert!(pl::clips(&app.state).contains(&placed), "the placed clip stays");
+    }
+
+    /// A tap on empty grid with Draw (a finger, no drag) places no clip and opens no
+    /// menu (v0.13.18, user refinement 2026-12-02 17:48 WIB: stray Pattern 1 clips
+    /// while copying).
+    #[test]
+    fn touch_tap_on_empty_grid_with_draw_places_no_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
+        assert_eq!(app.state.playlist.tool, pl::PlTool::Draw, "Draw is the default tool");
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        assert_eq!(pl::clips(&app.state).len(), 1, "a tap paints nothing");
+        assert!(app.state.playlist.popup.is_none(), "a tap opens no menu");
+        assert!(app.state.playlist.clip_bar.is_none(), "a tap on empty grid opens no bar");
+    }
+
+    /// A drag on empty grid with Draw still paints: the clip appears at the press cell.
+    #[test]
+    fn touch_drag_on_empty_grid_paints_a_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        app.touch_press = true;
+        app.mouse_move(empty.0, empty.1);
+        app.mouse_down();
+        app.touch_press = false;
+        // Past the 32 px touch slop the press becomes a paint; back to the press point
+        // the clip sits at the press cell, whatever the snap did on the way out.
+        app.mouse_move(empty.0 + 40.0, empty.1);
+        app.mouse_move(empty.0, empty.1);
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(pl::clips(&app.state).len(), 2, "the drag painted a clip");
+        let placed = pl::clips(&app.state)[1];
+        assert_eq!(placed.track, 2, "on the dragged track");
+        assert_eq!(placed.position, bar, "at the press cell");
+        assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
+    }
+
+    /// A tap on a clip selects it and opens the action bar (FL Studio Mobile's pattern):
+    /// Copy, Delete, Snap, Edit, More...
+    #[test]
+    fn touch_tap_on_a_clip_opens_the_action_bar() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        let bar = app.state.playlist.clip_bar.expect("a tap on a clip opens the bar");
+        assert_eq!(bar.index, 0, "the tapped clip");
+        assert_eq!(bar.clip, pl::clips(&app.state)[0], "the bar's clip");
+        assert_eq!(app.state.playlist.sel, vec![0], "the clip is selected");
+        assert!(app.state.playlist.popup.is_none(), "a tap opens no menu");
+        // The bar paints its five buttons.
+        frame(&mut app, &mut c, None);
+        for act in pl::ClipBarAct::ALL {
+            assert!(app.hits.iter().any(|h| h.action == Action::ClipBar(act)), "the bar has {act:?}");
+        }
+    }
+
+    /// A tap on empty grid closes the bar and paints nothing.
+    #[test]
+    fn touch_tap_on_empty_grid_closes_the_action_bar() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar opened");
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        assert!(app.state.playlist.clip_bar.is_none(), "the tap on empty grid closed the bar");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the tap painted nothing");
+        assert!(app.state.playlist.popup.is_none(), "no menu either");
+    }
+
+    /// Dragging a clip closes the bar and moves the clip (a tap opens the bar, a drag
+    /// still moves — the dragged clip was never pressed before, so the second press is
+    /// a drag, not a double-click into the piano roll).
+    #[test]
+    fn touch_drag_on_a_clip_closes_the_action_bar_and_moves_it() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar opened");
+        // A second clip, never pressed: drag it one bar later.
+        let i = pl::place(&mut app.state, 2, 4 * bar);
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[i]);
+        let (sx, sy) = (body.cx(), body.cy());
+        app.touch_press = true;
+        app.mouse_move(sx, sy);
+        app.mouse_down();
+        assert!(app.state.playlist.clip_bar.is_none(), "the press closed the bar");
+        app.touch_press = false;
+        app.mouse_move(sx + g.bar_w, sy);
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(pl::clips(&app.state)[i].position, 5 * bar, "one bar later");
+        assert!(app.state.playlist.clip_bar.is_none(), "a drag opens no bar");
+        assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
+    }
+
+    /// Copy from the bar, then tap empty grid: the New Clip / Paste menu opens, and
+    /// Paste puts the copy at the tapped tick and track. The bar stays after Copy (the
+    /// next tap is usually the paste).
+    #[test]
+    fn clip_bar_copy_then_tap_empty_grid_pastes() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar opened");
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Copy);
+        assert!(!app.state.playlist.clipboard.is_empty(), "Copy filled the clipboard");
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar stays after Copy");
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        let popup = app.state.playlist.popup.clone().expect("tap on empty grid after Copy opens the menu");
+        assert_eq!(popup.items.iter().map(|i| &*i.label).collect::<Vec<_>>(), ["New Clip", "Paste"], "New Clip / Paste");
+        let (tick, track) = match &popup.items[1].cmd {
+            pl::Cmd::PasteAt(t, tr) => (*t, *tr),
+            _ => panic!("Paste's command"),
+        };
+        let r = hit_rect(&app, &Action::PlPopup(1));
+        click(&mut app, &mut c, r);
+        assert!(app.state.playlist.popup.is_none(), "the menu closed");
+        assert_eq!(pl::clips(&app.state).len(), 2, "the paste landed");
+        let pasted = pl::clips(&app.state)[1];
+        assert_eq!((pasted.position, pasted.track), (tick, track), "at the tapped spot");
+    }
+
+    /// New Clip from the tap menu places a clip of the current source at the tapped
+    /// tick and track (the tap's own way to add a clip, now that a tap paints nothing).
+    #[test]
+    fn clip_bar_new_clip_places_the_current_source() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Copy);
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        let popup = app.state.playlist.popup.clone().expect("tap on empty grid after Copy opens the menu");
+        let (tick, track) = match &popup.items[0].cmd {
+            pl::Cmd::PlaceClip(t, tr) => (*t, *tr),
+            _ => panic!("New Clip's command"),
+        };
+        let r = hit_rect(&app, &Action::PlPopup(0));
+        click(&mut app, &mut c, r);
+        assert!(app.state.playlist.popup.is_none(), "the menu closed");
+        assert_eq!(pl::clips(&app.state).len(), 2, "the new clip landed");
+        let placed = pl::clips(&app.state)[1];
+        assert_eq!((placed.position, placed.track), (tick, track), "at the tapped spot");
+        assert_eq!(placed.source, pl::clips(&app.state)[0].source, "the current source's clip");
+    }
+
+    /// Delete from the bar removes the clip and closes the bar.
+    #[test]
+    fn clip_bar_delete_removes_the_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Delete);
+        assert_eq!(pl::clips(&app.state).len(), 0, "the clip is gone");
+        assert!(app.state.playlist.clip_bar.is_none(), "the bar closed");
+    }
+
+    /// Edit on a pattern clip's bar raises the piano roll (the pattern's editor).
+    #[test]
+    fn clip_bar_edit_pattern_raises_the_piano_roll() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Edit);
+        assert!(app.state.playlist.clip_bar.is_none(), "the bar closed");
+        assert!(app.state.shown(Win::PianoRoll), "the piano roll opened");
+    }
+
+    /// Edit on an audio clip's bar opens the pitch corrector (the audio clip's editor).
+    #[test]
+    fn clip_bar_edit_audio_opens_the_pitch_corrector() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let path = std::env::temp_dir().join(format!("os_bar_edit_{}.wav", std::process::id()));
+        write_sine_wav(&path, 440.0, 1.0);
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        let clip = pl::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[clip]);
+        touch_tap(&mut app, &mut c, body.cx(), body.cy());
+        let bar = app.state.playlist.clip_bar.expect("a tap on the audio clip opens the bar");
+        assert_eq!(bar.index, clip, "the audio clip");
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Edit);
+        assert!(app.state.playlist.clip_bar.is_none(), "the bar closed");
+        assert!(app.state.shown(Win::Pitch), "the pitch corrector opened");
+        assert!(app.state.message.as_deref().unwrap_or("").contains("Analysing"), "{:?}", app.state.message);
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state.pitch_correct_job.is_none(), "the analysis finished");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Snap on the bar toggles the global snap (there is no per-clip snap in the model):
+    /// off, then on again, and the bar stays for more taps.
+    #[test]
+    fn clip_bar_snap_toggles_the_global_snap() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        assert_ne!(pl::grid_snap(&app.state), pl::Snap::None, "snap starts on");
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Snap);
+        assert_eq!(pl::grid_snap(&app.state), pl::Snap::None, "Snap turned it off");
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar stays after Snap");
+        click_clip_bar(&mut app, &mut c, pl::ClipBarAct::Snap);
+        assert_ne!(pl::grid_snap(&app.state), pl::Snap::None, "Snap turned it back on");
+    }
+
+    /// A hold on empty grid after Copy still opens the New Clip / Paste menu (the
+    /// copy-paste path keeps its long-press, even though a hold with an empty clipboard
+    /// opens nothing).
+    #[test]
+    fn touch_hold_on_empty_grid_after_copy_opens_the_paste_menu() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
+        app.state.playlist.sel = vec![0];
+        pl::run(&mut app, pl::Cmd::Copy);
+        touch_hold(&mut app, &mut c, empty.0, empty.1);
+        let popup = app.state.playlist.popup.clone().expect("a hold on empty grid after Copy opens the menu");
+        assert_eq!(popup.items.iter().map(|i| &*i.label).collect::<Vec<_>>(), ["New Clip", "Paste"], "New Clip / Paste");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the hold paints nothing");
+    }
+
+    /// Dragging a sample from the Browser to an empty track drops an audio clip there
+    /// (v0.13.18: the tap never paints, so drag-and-drop is the way to add a sample).
+    #[test]
+    fn browser_drag_sample_to_empty_track_places_an_audio_clip() {
+        use crate::playlist as pl;
+        use crate::views::browser::rows;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let dir = std::env::temp_dir().join(format!("os_bar_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Drop 01.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44100, &vec![0.0; 44100]).unwrap();
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.file = None;
+        app.state.path = None;
+        app.state.playlist.reset();
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        app.drop_file(dir.clone());
+        frame(&mut app, &mut c, None);
+        let i = rows(&app.state).iter().position(|r| r.label == "Drop 01").expect("sample row");
+        let grid = app.pl_grid().expect("grid");
+        let n0 = pl::clips(&app.state).len();
+        // Drag the sample onto track 2, an empty track.
+        let src = hit_rect(&app, &Action::BrowserRow(i));
+        app.mouse_move(src.cx(), src.cy());
+        app.mouse_down();
+        app.mouse_move(src.cx() + 40.0, src.cy());
+        let g = pl::PGeom::new(&app.state, grid);
+        let (x, y) = (grid.x + 100.0, g.y_of(2) + g.rows.clip_h(2) / 2.0);
+        app.mouse_move(x, y);
+        let (track, tick) = (g.track_at(y), pl::snap_place(&app.state, &g, g.tick_at(x), false));
+        app.mouse_up();
+        for _ in 0..5000 {
+            crate::audio_file::decode_tick(&mut app);
+            if app.decode_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let clips = pl::clips(&app.state);
+        assert_eq!(clips.len(), n0 + 1, "the drop placed an audio clip");
+        let last = clips.last().unwrap();
+        assert_eq!((last.track, last.position), (track, tick), "at the drop spot");
+        assert!(matches!(last.source, os_model::ClipSource::Channel(_)), "an audio clip");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A short hold is not a long-press: under 550 ms the finger's lift synthesizes no

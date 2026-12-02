@@ -1485,6 +1485,54 @@ fn tool_face(ui: &mut Ui, b: Rect, on: bool, hov: bool) -> Color {
     if on { t.glyph } else if hov { t.text.shade(0.3) } else { t.text }
 }
 
+/// The tap action bar (FL Studio Mobile's pattern, v0.13.18): five finger-sized round
+/// buttons above the tapped clip — Copy, Delete, Snap, Edit, More... — so a clip's
+/// actions need no long-press. Only while the bar is open, no menu is up, and the
+/// playlist is in front.
+fn paint_clip_bar(ui: &mut Ui, s: &State) {
+    let Some(bar) = s.playlist.clip_bar else { return };
+    if s.playlist.popup.is_some() || !s.in_front(Win::Playlist) {
+        return;
+    }
+    let Some(grid) = grid_of(s) else { return };
+    // A stale bar (its clip moved or was deleted since it opened) paints nothing.
+    let Some(c) = pl::clips(s).get(bar.index).copied().filter(|c| *c == bar.clip) else { return };
+    let t = ui.t;
+    let g = PGeom::new(s, grid);
+    let r = g.clip_rect(&c);
+    // A white outline marks the bar's clip (FLM selects it the same way).
+    ui.c.stroke_rrect(r.outset(1.0), 2.0, 2.0, Color::rgb(0xffffff));
+    // Five Ø44 px circles, 8 px apart: 252 px wide. Above the clip; below it when
+    // there is no room above; clamped to the screen.
+    const D: f32 = 44.0;
+    const GAP: f32 = 8.0;
+    let n = pl::ClipBarAct::ALL.len() as f32;
+    let w = n * D + (n - 1.0) * GAP;
+    let (sw, sh) = ui.c.size();
+    let x0 = (r.cx() - w / 2.0).clamp(4.0, (sw - w - 4.0).max(4.0));
+    let mut y = r.y - D - 6.0;
+    if y < grid.y + 4.0 {
+        y = r.bottom() + 6.0;
+    }
+    y = y.min((sh - D - 4.0).max(4.0));
+    let font = Font::new(12);
+    let snap_off = pl::grid_snap(s) == pl::Snap::None;
+    for (i, act) in pl::ClipBarAct::ALL.into_iter().enumerate() {
+        let cx = x0 + D / 2.0 + i as f32 * (D + GAP);
+        let cy = y + D / 2.0;
+        let b = Rect::new(cx - D / 2.0, y, D, D);
+        let dim = act == pl::ClipBarAct::Snap && snap_off;
+        let hov = ui.hit(b, Action::ClipBar(act), act.hint());
+        let face = if hov { t.glyph } else { t.s(0x2a3136) };
+        ui.c.fill_circle(cx, cy, D / 2.0, face);
+        ui.c.stroke_circle(cx, cy, D / 2.0, 1.0, t.text.with_alpha(90));
+        let label = act.label();
+        let tw = ui.c.text_width(font, label);
+        let ink = if dim { t.text.with_alpha(110) } else { t.text };
+        ui.c.text(font, cx - tw / 2.0, y + (D - 12.0) / 2.0, ink, label);
+    }
+}
+
 /// The open playlist popup menu and its submenu, and the inline text box (drawn above everything).
 pub fn paint_overlays(ui: &mut Ui, s: &State) {
     if let Some(p) = &s.playlist.popup {
@@ -1506,6 +1554,7 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
             }
         });
     }
+    paint_clip_bar(ui, s);
     if let Some(e) = &s.playlist.edit
         && let pl::EditTarget::TypeIn(t, norm) = e.target
     {

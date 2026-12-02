@@ -269,6 +269,9 @@ pub enum Cmd {
     /// Paste at a tick on a track: the earliest clip starts there, the topmost clip lands on that track
     /// (the grid menu's Paste, at the long-pressed place; the track menu's Paste, on that track).
     PasteAt(u32, u16),
+    /// Place a clip of the current source at a tick on a track (the tap menu's "New Clip":
+    /// the way to add a clip by tapping now that a tap on empty grid paints nothing).
+    PlaceClip(u32, u16),
     Duplicate,
     Delete,
     ShiftTime(i32),
@@ -572,6 +575,63 @@ pub struct Popup {
     pub scroll: [usize; 2],
 }
 
+/// The tap action bar (FL Studio Mobile style): one tap on a clip selects it and shows
+/// Copy / Delete / Snap / Edit / More... floating above it, instead of a long-press menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipBar {
+    /// Index of the clip the bar is open for.
+    pub index: usize,
+    /// The clip as it was when the bar opened: the bar is only drawn while the clip at
+    /// `index` is still this clip (a delete / undo / paste that renumbers the clips
+    /// must not leave the bar pointing at a different one).
+    pub clip: Clip,
+}
+
+/// A button of the tap action bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipBarAct {
+    Copy,
+    Delete,
+    Snap,
+    Edit,
+    More,
+}
+
+impl ClipBarAct {
+    /// The bar's buttons, left to right, as FL Studio Mobile shows them.
+    pub const ALL: [ClipBarAct; 5] = [ClipBarAct::Copy, ClipBarAct::Delete, ClipBarAct::Snap, ClipBarAct::Edit, ClipBarAct::More];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipBarAct::Copy => "Copy",
+            ClipBarAct::Delete => "Delete",
+            ClipBarAct::Snap => "Snap",
+            ClipBarAct::Edit => "Edit",
+            ClipBarAct::More => "More...",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            ClipBarAct::Copy => "Copy the clip (tap empty grid to paste it)",
+            ClipBarAct::Delete => "Delete the clip",
+            ClipBarAct::Snap => "Snap on / off",
+            ClipBarAct::Edit => "Edit the clip (pitch corrector for audio, piano roll for patterns)",
+            ClipBarAct::More => "More clip actions",
+        }
+    }
+}
+
+/// What a touch tap on the playlist grid was (tap-vs-drag, v0.13.18).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlTap {
+    /// An unmoved tap on a clip: open the action bar for it.
+    Clip(usize),
+    /// An unmoved tap on empty grid at (tick, track): open the New Clip / Paste menu
+    /// there (only when something is copied).
+    Empty { tick: u32, track: u16 },
+}
+
 /// A Themes tile's menu (Settings > Theme; `App::theme_cmd`): the tile's index in `SettingsUi::themes`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThemeCmd {
@@ -718,6 +778,10 @@ pub struct PlaylistState {
     pub gain_clip: Option<f32>,
     pub overlay: Option<Overlay>,
     pub popup: Option<Popup>,
+    /// The tap action bar (FL Studio Mobile style), when one tap selected a clip: the
+    /// clip it is open for. Transient like the popup: any press but one on its own
+    /// buttons closes it.
+    pub clip_bar: Option<ClipBar>,
     /// The open submenu's own submenu: (the popup item whose submenu is open, that submenu's item).
     pub popup_sub2: Option<(usize, usize)>,
     pub edit: Option<TextEdit>,
@@ -781,6 +845,7 @@ impl Default for PlaylistState {
             gain_clip: None,
             overlay: None,
             popup: None,
+            clip_bar: None,
             popup_sub2: None,
             edit: None,
             typein_norm: false,
@@ -3048,10 +3113,20 @@ pub fn lane_menu(tick: u32, x: f32, y: f32) -> Popup {
     Popup { x, y, items: lane_items(tick), sub: None, scroll: [0; 2] }
 }
 
-/// Right-click (long-press on touch) on empty playlist grid, with something copied: Paste at the clicked tick
-/// and track.
+/// Right-click (long-press on touch) on empty playlist grid, with something copied — and a
+/// tap on empty grid after Copy: "New Clip" places a clip of the current source there
+/// (the tap's own way to add a clip), "Paste" pastes at the tapped tick and track.
 pub(crate) fn empty_menu(tick: u32, track: u16, x: f32, y: f32) -> Popup {
-    Popup { x, y, items: vec![PItem::new("Paste", Cmd::PasteAt(tick, track)).key("Ctrl+V")], sub: None, scroll: [0; 2] }
+    Popup {
+        x,
+        y,
+        items: vec![
+            PItem::new("New Clip", Cmd::PlaceClip(tick, track)),
+            PItem::new("Paste", Cmd::PasteAt(tick, track)).key("Ctrl+V"),
+        ],
+        sub: None,
+        scroll: [0; 2],
+    }
 }
 
 /// Marker `i`'s menu (§7a): the row's items at `tick`, a header "<name> at <bar>:<step>:<tick>", Delete, Rename...,
@@ -3111,6 +3186,12 @@ pub fn knob_menu(s: &State, auto: Option<(u32, String, f64)>, typein: Option<cra
 pub enum PlDrag {
     /// `fresh` = the clip was just placed (its undo step stays even without a move).
     Move { x0: f32, y0: f32, orig: Vec<(usize, Clip)>, fresh: bool },
+    /// A touch press on empty grid that has not moved yet (Draw / Paint): no clip is
+    /// placed until the finger actually drags — a tap leaves nothing behind, and a
+    /// hold never paints either (the drag threshold is the touch slop). `paint` = the
+    /// Paint tool (else Draw, which moves the clip once placed). `track` / `start` are
+    /// the press's track and snapped tick; (`x0`, `y0`) the press point.
+    PaintPending { track: u16, start: u32, x0: f32, y0: f32, paint: bool },
     ResizeL { x0: f32, orig: Vec<(usize, Clip)> },
     ResizeR { x0: f32, orig: Vec<(usize, Clip)> },
     Slip { x0: f32, i: usize, orig: Clip },
@@ -3559,16 +3640,24 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 s.playlist.overlay = Some(Overlay::Slice { tick: t, t0: track, t1: track });
             }
             None => {
-                // FL's name for placing the current source's clip (spec: ui/settings-choices.md "Undo history").
-                snapshot_as(s, "Playlist fill paint clip");
                 s.playlist.sel.clear();
                 let start = snap_place(s, &g, tick, alt);
-                let i = place(s, track, start);
-                let c = clips(s)[i];
-                if tool == PlTool::Paint {
-                    app.drag = Some(Drag::Pl(PlDrag::Paint { track, start, len: c.length.max(1) }));
+                if app.touch_press {
+                    // A finger's press on empty grid: a tap must not paint a clip (user
+                    // refinement 2026-12-02 17:48 WIB — stray Pattern 1 clips all over the
+                    // playlist while copying). The clip is only placed once the finger
+                    // actually drags (`PlDrag::PaintPending`); a tap leaves nothing.
+                    app.drag = Some(Drag::Pl(PlDrag::PaintPending { track, start, x0: x, y0: y, paint: tool == PlTool::Paint }));
                 } else {
-                    app.drag = Some(Drag::Pl(PlDrag::Move { x0: x, y0: y, orig: vec![(i, c)], fresh: true }));
+                    // FL's name for placing the current source's clip (spec: ui/settings-choices.md "Undo history").
+                    snapshot_as(s, "Playlist fill paint clip");
+                    let i = place(s, track, start);
+                    let c = clips(s)[i];
+                    if tool == PlTool::Paint {
+                        app.drag = Some(Drag::Pl(PlDrag::Paint { track, start, len: c.length.max(1) }));
+                    } else {
+                        app.drag = Some(Drag::Pl(PlDrag::Move { x0: x, y0: y, orig: vec![(i, c)], fresh: true }));
+                    }
                 }
             }
             Some(i) => {
@@ -3710,9 +3799,33 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
     let (x, y) = app.mouse;
     let alt = app.alt;
     let shift = app.shift;
+    // The touch slop in logical px, read before `s` borrows the state (the PaintPending
+    // arm needs it, and a whole-`app` borrow would clash with `s`).
+    let slop = app.touch_slop();
     let s = &mut app.state;
     let g = PGeom::new(s, grid);
     match d {
+        PlDrag::PaintPending { track, start, x0, y0, paint } => {
+            // Not a drag yet: the finger has not travelled past the touch slop, so
+            // nothing is placed — a tap leaves nothing behind, and a hold never paints
+            // either (the hold's wobble stays inside the same slop). Past it, the press
+            // becomes the paint it would have been, placed where the finger came down,
+            // and the drag carries on from there.
+            if (x - x0).abs().max((y - y0).abs()) < slop {
+                return;
+            }
+            snapshot_as(s, "Playlist fill paint clip");
+            let i = place(s, track, start);
+            let c = clips(s)[i];
+            let d = if paint {
+                PlDrag::Paint { track, start, len: c.length.max(1) }
+            } else {
+                PlDrag::Move { x0, y0, orig: vec![(i, c)], fresh: true }
+            };
+            app.drag = Some(Drag::Pl(d.clone()));
+            app.invalidate();
+            drag_move(app, d, grid);
+        }
         PlDrag::TrackSize { row, y0, h0, moved } => {
             if !moved && (y - y0).abs() < 3.0 {
                 return;
@@ -4006,6 +4119,10 @@ pub fn drag_end(app: &mut App, d: PlDrag, grid: Rect) {
             if same && !app.shift {
                 crate::history::unrecord(s);
             }
+        }
+        PlDrag::PaintPending { .. } => {
+            // A tap on empty grid: the press never placed a clip, so there is nothing
+            // to settle and no undo step.
         }
         _ => {}
     }
@@ -4588,6 +4705,8 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             return Some(m);
         }
         Cmd::PitchCorrect(i) => {
+            // The pitch dialog takes over the playlist: the tap bar goes with it.
+            app.state.playlist.clip_bar = None;
             let m = crate::pitch_correct::open_from_clip(app, i);
             app.invalidate();
             return Some(m);
@@ -4689,6 +4808,12 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::PasteAt(tick, track) => {
             snapshot(s);
             paste_at(s, tick, track);
+            None
+        }
+        Cmd::PlaceClip(tick, track) => {
+            snapshot(s);
+            let i = place(s, track, tick);
+            s.playlist.sel = vec![i];
             None
         }
         Cmd::Duplicate => {
@@ -4978,6 +5103,8 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             Some(format!("Stutter: {n} slices"))
         }
         Cmd::ClipEditSource(i) => {
+            // The piano roll takes over the playlist: the tap bar goes with it.
+            s.playlist.clip_bar = None;
             if let Some(ClipSource::Pattern(n)) = clips(s).get(i).map(|c| c.source) {
                 s.pattern = n;
                 s.raise(crate::app::Win::PianoRoll);
