@@ -1544,7 +1544,13 @@ fn paint_resize_handles(ui: &mut Ui, r: Rect) {
 }
 
 fn paint_clip_bar(ui: &mut Ui, s: &State) {
-    if s.playlist.popup.is_some() || !s.in_front(Win::Playlist) {
+    // The Pitch dialog floats over the playlist, and this overlay paints after every window,
+    // so the clip bar would draw on top of the dialog (v0.13.21: the white selection outline
+    // and resize handles pierced through the pitch corrector). The playlist is still "in
+    // front" while the dialog is up — it is maxed and docked — so in_front alone cannot tell,
+    // and the bar needs its own guard. The selection itself is untouched, so the bar comes
+    // back when the dialog closes.
+    if s.playlist.popup.is_some() || s.shown(Win::Pitch) || !s.in_front(Win::Playlist) {
         return;
     }
     let Some(grid) = grid_of(s) else { return };

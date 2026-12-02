@@ -34,9 +34,10 @@ pub fn sci_name(midi: i32) -> String {
     format!("{}{}", NAMES[midi.rem_euclid(12) as usize], midi.div_euclid(12) - 1)
 }
 
-/// The dialog's default size (logical px); clamped to the screen in `open_pitch`, so it never
-/// covers a phone screen (720x480 hid the status line and the lower grid on a ~873x393 screen).
-pub const SIZE: (f32, f32) = (720.0, 480.0);
+/// The dialog's default size (logical px); clamped to the screen in `open_pitch`, so it stays
+/// clearly smaller than a phone screen (the old 720x480 filled ~82% of a ~873x393 screen and
+/// the user still called it too big, v0.13.21).
+pub const SIZE: (f32, f32) = (640.0, 400.0);
 /// The keys strip's width (logical px).
 pub const KEYS_W: f32 = 46.0;
 /// The toolbar's button widths, in order: Flatten cycle, Datarin, -1, +1, Harmony cycle,
@@ -510,25 +511,27 @@ impl App {
     /// it was left).
     pub(crate) fn open_pitch(&mut self) {
         let s = &mut self.state;
-        // Clamp the dialog to the screen: at most ~90% of the width and the height below the
-        // toolbar, so the keys, every button and the status line stay on screen on a phone
-        // (720x480 hid the status line and the lower grid on a ~873x393 phone screen).
+        // Clamp the dialog to the screen with a clear margin on every side, so it reads as a
+        // small floating dialog instead of a near-fullscreen one: at most the default size,
+        // at most ~80% of the height below the toolbar, and at least 24 px from the left/right
+        // edges (on a ~873x393 phone that is 640x275, centred, with the toolbar, the keys,
+        // every button and the status line on screen).
         // The position is clamped too, so a reopen after a rotation never lands off-screen.
         let wy = crate::views::work_y(s);
-        let w = SIZE.0.min((s.screen.0 - 16.0).max(320.0));
-        let h = SIZE.1.min((s.screen.1 - wy - 8.0).max(240.0));
+        let w = SIZE.0.min((s.screen.0 - 48.0).max(320.0));
+        let h = SIZE.1.min(((s.screen.1 - wy) * 0.8).max(240.0));
         s.pitch_correct.size = (w, h);
         if !s.shown(crate::app::Win::Pitch) {
             if !s.pitch_correct.placed {
                 s.pitch_correct.pos = (
-                    ((s.screen.0 - w) / 2.0).max(8.0).round(),
-                    ((s.screen.1 - h) / 2.0).max(wy).round(),
+                    ((s.screen.0 - w) / 2.0).max(24.0).round(),
+                    ((s.screen.1 - h) / 2.0).max(wy + 8.0).round(),
                 );
                 s.pitch_correct.placed = true;
             }
             s.pitch_correct.pos = (
-                s.pitch_correct.pos.0.clamp(8.0, (s.screen.0 - w).max(8.0)),
-                s.pitch_correct.pos.1.clamp(wy, (s.screen.1 - h).max(wy)),
+                s.pitch_correct.pos.0.clamp(24.0, (s.screen.0 - w).max(24.0)),
+                s.pitch_correct.pos.1.clamp(wy + 8.0, (s.screen.1 - h).max(wy + 8.0)),
             );
         }
         s.raise(crate::app::Win::Pitch);

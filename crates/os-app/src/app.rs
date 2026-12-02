@@ -14218,8 +14218,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The phone's logical screen (Poco X3 Pro, 2400x1080 at ~2.75 scale): the 720x480 dialog is
-    /// taller than the screen, so its bottom — the status line and the grid's lower rows — is cut off.
+    /// The phone's logical screen (Poco X3 Pro, 2400x1080 at ~2.75 scale): the dialog stays
+    /// clearly smaller than the screen, with a margin on every side — the old 720x480 filled
+    /// ~82% of the width and the user still called it too big (v0.13.21).
     #[test]
     fn pitch_dialog_fits_a_phone_screen() {
         let Ok(mut c) = Canvas::new(873, 393, 1.0) else { return };
@@ -14231,9 +14232,51 @@ mod tests {
         let (sw, sh) = app.state.screen;
         assert!(r.right() <= sw, "the dialog fits the screen's width: {r:?} on {sw}x{sh}");
         assert!(r.bottom() <= sh, "the dialog fits the screen's height: {r:?} on {sw}x{sh}");
+        // Clearly smaller, not near-fullscreen: at most ~75% of the width and of the height,
+        // with playlist visible on every side of the dialog.
+        assert!(r.w <= sw * 0.75, "the dialog leaves playlist visible on the sides: {r:?} on {sw}x{sh}");
+        assert!(r.h <= sh * 0.75, "the dialog leaves playlist visible above and below: {r:?} on {sw}x{sh}");
+        assert!(r.x >= 24.0, "a left margin: {r:?}");
+        assert!(sw - r.right() >= 24.0, "a right margin: {r:?} on {sw}x{sh}");
+        assert!(sh - r.bottom() >= 16.0, "a bottom margin: {r:?} on {sw}x{sh}");
         // The keys strip, the toolbar buttons and the close X are all inside the screen.
         let g = app.state.pitch_correct.grid_rect();
         assert!(g.y >= 0.0 && g.bottom() <= sh, "the grid is on screen: {g:?}");
+    }
+
+    /// The white-line bug (v0.13.21, the user's screenshot): with a clip selected, opening the
+    /// Pitch dialog left the playlist's clip bar — the white selection outline and the resize
+    /// handles — painted on top of the dialog. The overlay paints after every window, and the
+    /// playlist is still "in front" while the dialog floats over it (it is maxed and docked),
+    /// so the bar needs its own guard. While the dialog is up the bar hides; closing the
+    /// dialog brings it back, the selection untouched.
+    #[test]
+    fn clip_bar_hides_while_the_pitch_dialog_is_open() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "a tap on a clip opens the bar");
+        // The bar's buttons are hit-registered while the dialog is closed.
+        frame(&mut app, &mut c, None);
+        assert!(clip_bar_live(&app), "the bar's buttons are live");
+        // Open the Pitch dialog: the bar (and the outline + handles it paints) must vanish.
+        app.open_pitch();
+        frame(&mut app, &mut c, None);
+        assert!(app.state.shown(Win::Pitch), "the dialog opened");
+        assert!(!clip_bar_live(&app), "no clip-bar hit while the dialog is open");
+        assert!(app.state.playlist.clip_bar.is_some(), "the selection is untouched");
+        // Closing the dialog brings the bar back.
+        app.state.hide(Win::Pitch);
+        frame(&mut app, &mut c, None);
+        assert!(!app.state.shown(Win::Pitch), "the dialog closed");
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar is still there after the dialog closes");
+        assert!(clip_bar_live(&app), "the bar's buttons are live again");
+    }
+
+    /// Whether the last paint registered any of the clip bar's buttons (its hits are rebuilt
+    /// every paint, so this tells whether `paint_clip_bar` drew anything).
+    fn clip_bar_live(app: &App) -> bool {
+        app.hits.iter().any(|h| matches!(h.action, Action::ClipBar(_)))
     }
 
     #[test]
