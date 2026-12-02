@@ -4711,12 +4711,21 @@ impl App {
         self.pl_grid
     }
 
+    /// The touch slop in physical px: how far a finger may travel and still be a hold
+    /// (and a tap, not a drag) — ~8 dp at 400 dpi, Android's own touch slop. 15 px
+    /// (~1 mm) was far too tight: a finger held still for 550 ms wobbles more than
+    /// that, so real holds were cancelled and no menu ever opened. Lives here, not
+    /// in `touch_mouse` (that module is `#[cfg(any(target_os = "android", test))]`,
+    /// so a desktop build would not see it): the touch layer and the playlist's
+    /// tap-vs-drag share this one distance.
+    pub(crate) const TOUCH_SLOP_PX: f64 = 32.0;
+
     /// The touch slop in logical pixels: how far a finger may travel and still be a tap, not
-    /// a drag — the touch layer's 32 physical px (`touch_mouse::SLOP`) at the canvas scale
-    /// (Poco X3 Pro ~2.75 → ~11.6 px; tests at scale 1.0 → 32 px). The playlist's tap-vs-drag
-    /// uses this so a hold, whose wobble stays inside the slop, never paints a clip.
+    /// a drag — `TOUCH_SLOP_PX` at the canvas scale (Poco X3 Pro ~2.75 → ~11.6 px; tests
+    /// at scale 1.0 → 32 px). The playlist's tap-vs-drag uses this so a hold, whose
+    /// wobble stays inside the slop, never paints a clip.
     pub(crate) fn touch_slop(&self) -> f32 {
-        (crate::touch_mouse::SLOP as f32) / self.px_scale.max(1.0)
+        (Self::TOUCH_SLOP_PX as f32) / self.px_scale.max(1.0)
     }
 
     /// The playlist takes the editing keys: it is shown and above the piano roll (or the piano roll is hidden),

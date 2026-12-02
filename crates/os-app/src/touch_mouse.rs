@@ -19,12 +19,6 @@ use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 
 /// A finger held still this long is a right click.
 const HOLD: Duration = Duration::from_millis(550);
-/// A finger that travelled this far is a drag, not a hold (physical px): ~8 dp at 400 dpi,
-/// Android's own touch slop. 15 px (~1 mm) was far too tight — a finger held still for 550 ms
-/// wobbles more than that, so real holds were cancelled and no menu ever opened.
-/// The playlist's tap-vs-drag (a tap paints nothing) uses the same distance, in logical px
-/// (`App::touch_slop`), so a hold never paints a clip either.
-pub(crate) const SLOP: f64 = 32.0;
 /// Fingers closer than this are not a pinch (physical px): their spread is noise, not a zoom.
 const PINCH_MIN: f64 = 2.0;
 
@@ -140,7 +134,10 @@ impl TouchMouse {
                 if let Some((x0, y0)) = self.down {
                     let dx = x0 - t.location.x;
                     let dy = y0 - t.location.y;
-                    if dx * dx + dy * dy > SLOP * SLOP {
+                    // A finger that travelled this far is a drag, not a hold: the shared
+                    // touch slop (`App::TOUCH_SLOP_PX`, physical px).
+                    let slop = crate::app::App::TOUCH_SLOP_PX;
+                    if dx * dx + dy * dy > slop * slop {
                         self.down = None;
                         self.at = None;
                     }
