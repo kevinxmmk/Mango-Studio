@@ -3046,7 +3046,7 @@ pub fn lane_menu(tick: u32, x: f32, y: f32) -> Popup {
 
 /// Right-click (long-press on touch) on empty playlist grid, with something copied: Paste at the clicked tick
 /// and track.
-fn empty_menu(tick: u32, track: u16, x: f32, y: f32) -> Popup {
+pub(crate) fn empty_menu(tick: u32, track: u16, x: f32, y: f32) -> Popup {
     Popup { x, y, items: vec![PItem::new("Paste", Cmd::PasteAt(tick, track)).key("Ctrl+V")], sub: None, scroll: [0; 2] }
 }
 

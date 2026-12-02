@@ -1334,6 +1334,11 @@ pub struct App {
     /// synthesizes the hold's right-click; read and cleared by `mouse_down_right`). The piano roll's menus
     /// open on it; a mouse right-click keeps the tool's own behaviour (spec: ui/piano-roll.md §9).
     pub touch_right: bool,
+    /// A touch press's undo mark: the grid action it hit and `history.done()` before it. A long-press
+    /// takes back what that press did (a clip the Draw tool painted, a note it drew) before opening
+    /// the menu; a mouse press leaves no mark, so a mouse right-click keeps the tool's own
+    /// behaviour. Read and cleared by `mouse_down_right`.
+    pub touch_press_mark: Option<(Action, usize)>,
     /// The press being fed comes from a finger, not the mouse (set by the touch layer around the batch it
     /// synthesizes; read by `mouse_down` when it starts a knob drag). A finger's drag turns a knob at the
     /// touch rate, a mouse drag at the mouse rate.
@@ -1631,6 +1636,7 @@ impl App {
             raise_at: None,
             armed_right: None,
             touch_right: false,
+            touch_press_mark: None,
             touch_press: false,
             hover_rect: None,
             damage: Damage::Full,
@@ -6415,6 +6421,14 @@ impl App {
         self.pressed = action.clone();
         self.armed = None;
         self.armed_right = None;
+        // A touch press on a grid may become a long-press: remember what it hit and the undo
+        // depth before it, so `mouse_down_right` can take back what the press did. A mouse
+        // press leaves no mark.
+        if self.touch_press {
+            if let Some(a @ (Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_))) = &action {
+                self.touch_press_mark = Some((a.clone(), self.state.history.done()));
+            }
+        }
         // A dialog takes every click (spec: ui/dialogs.md §3).
         if self.modal_open() {
             // The time signature dialog's value list (the app's popup) takes its own; a click anywhere else closes it.
@@ -6970,7 +6984,27 @@ impl App {
         }
         self.smooth.stop();
         let (x, y) = self.mouse;
-        let action = self.top_hit(x, y).map(|h| h.action.clone());
+        let mut action = self.top_hit(x, y).map(|h| h.action.clone());
+        // A touch long-press takes back what its own press did first: the press already ran the
+        // tool — the Draw tool painted a clip / drew a note — and the hold must not leave it
+        // behind. Only the press's own step goes (the undo depth grew since the press); anything
+        // else stays. The hit list is stale where that step went, so a piano hit is re-derived
+        // from the model.
+        if touch_right {
+            if let Some((a, done)) = self.touch_press_mark.take() {
+                if matches!(a, Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_))
+                    && self.state.history.done() > done
+                {
+                    crate::history::undo(&mut self.state);
+                    if matches!(action, Some(Action::PianoNote(_) | Action::PianoGrid)) {
+                        action = match self.piano_geom().and_then(|g| crate::piano::note_at(&self.state, &g, x, y)) {
+                            Some(i) => Some(Action::PianoNote(i)),
+                            None => Some(Action::PianoGrid),
+                        };
+                    }
+                }
+            }
+        }
         if self.state.menu_open.is_some() {
             self.state.menu_open = None;
             // With its submenu.
@@ -7091,6 +7125,12 @@ impl App {
                 self.state.playlist.popup = Some(crate::piano_tools::grid_menu(&self.state, tick, x, y));
                 return self.invalidate();
             }
+            // The playlist grid, on a touch long-press only: the clip's menu on a clip, Paste on
+            // empty grid with something copied; any tool. A mouse right-click keeps the tool's own
+            // behaviour (Delete while held in Draw, a move in Select — spec: ui/playlist.md §3).
+            Some(Action::PlaylistArea) if touch_right => {
+                return self.playlist_long_press(x, y);
+            }
             _ => {}
         }
         if self.state.playlist.popup.is_some() && !matches!(action, Some(Action::PlPopup(_) | Action::PlPopupSub(_) | Action::PlPopupSub2(_))) {
@@ -7184,6 +7224,27 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A touch long-press on the playlist grid: the clip's menu on a clip (the clip joins the
+    /// selection first, so the menu's Cut / Copy / Duplicate take it), Paste on empty grid with
+    /// something copied, nothing when there is nothing to paste.
+    fn playlist_long_press(&mut self, x: f32, y: f32) {
+        use crate::playlist as pl;
+        let Some(grid) = self.pl_grid else { return };
+        let g = pl::PGeom::new(&self.state, grid);
+        let track = g.track_at(y);
+        let tick = g.tick_at(x).max(0.0);
+        if let Some(ci) = pl::clip_at(&self.state, &g, x, y) {
+            if !self.state.playlist.sel.contains(&ci) {
+                self.state.playlist.sel = pl::with_groups(&self.state, vec![ci]);
+            }
+            self.state.playlist.popup = Some(pl::clip_menu(&self.state, ci, x, y));
+        } else if !self.state.playlist.clipboard.is_empty() {
+            let tick = pl::snap_place(&self.state, &g, tick, self.alt);
+            self.state.playlist.popup = Some(pl::empty_menu(tick, track, x, y));
+        }
+        self.invalidate();
     }
 
     pub fn mouse_up(&mut self) {
@@ -18586,6 +18647,154 @@ mod tests {
         app.mouse_down_right();
         app.mouse_up();
         assert!(app.state.playlist.popup.is_none(), "mouse right-click on empty grid opens no menu");
+    }
+
+    /// A finger's hold as the touch layer feeds it: the press (from the finger, so `touch_press`
+    /// is on for its batch, as the shell sets it), the lift, then the hold's synthesized
+    /// right-click. A frame between the lift and the right-click, as the shell redraws between
+    /// events.
+    fn touch_hold(app: &mut App, c: &mut Canvas, x: f32, y: f32) {
+        app.touch_press = true;
+        app.mouse_move(x, y);
+        app.mouse_down();
+        app.touch_press = false;
+        app.mouse_up();
+        frame(app, c, None);
+        app.touch_right = true;
+        app.mouse_down_right();
+        app.mouse_up();
+    }
+
+    /// The playlist in front with one pattern clip on track 1 at bar 2 (Draw is the default
+    /// tool): the clip's body centre, and an empty-grid point on track 3 at bar 2.
+    fn playlist_hold_app(c: &mut Canvas) -> (App, (f32, f32), (f32, f32)) {
+        use crate::playlist as pl;
+        let mut app = App::new(None);
+        app.state.z = vec![Win::Playlist];
+        app.paint(c, None);
+        pl::arr_mut(&mut app.state).clips.clear();
+        let bar = 4 * u32::from(app.state.project.ppq);
+        pl::place(&mut app.state, 0, bar);
+        app.paint(c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let clip = pl::clips(&app.state)[0];
+        let body = g.body(&clip);
+        let on_clip = (body.cx(), body.cy());
+        let empty = (g.x_of(bar as f32 + 10.0), g.y_of(2) + g.rows.clip_h(2) / 2.0);
+        (app, on_clip, empty)
+    }
+
+    /// A touch long-press on the playlist (not a mouse right-click) opens the clip's menu in any
+    /// tool, and takes back what the press itself did: the Draw tool's press paints a clip on
+    /// empty grid, which the hold must not leave behind. On empty grid with something copied it
+    /// pastes there; a real drag still moves the clip.
+    #[test]
+    fn touch_long_press_opens_the_playlist_clip_menu() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        assert_eq!(app.state.playlist.tool, pl::PlTool::Draw, "Draw is the default tool");
+        let orig = pl::clips(&app.state)[0];
+        // Hold on the clip: the menu opens with Cut / Copy / Paste / Duplicate, the clip stays.
+        touch_hold(&mut app, &mut c, on_clip.0, on_clip.1);
+        let popup = app.state.playlist.popup.clone().expect("long-press on a clip opens the menu");
+        for label in ["Cut", "Copy", "Paste", "Duplicate"] {
+            assert!(popup.items.iter().any(|i| i.label == label), "menu has {label}");
+        }
+        assert_eq!(pl::clips(&app.state).len(), 1, "no clip painted by the hold");
+        assert_eq!(pl::clips(&app.state)[0], orig, "the clip stays where it was");
+        app.state.playlist.popup = None;
+        // Hold on empty grid with nothing copied: nothing painted, no menu.
+        touch_hold(&mut app, &mut c, empty.0, empty.1);
+        assert!(app.state.playlist.popup.is_none(), "nothing to paste, no menu");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the hold paints nothing");
+        // Copy the clip, then hold on empty grid: the Paste menu opens, still nothing painted.
+        app.state.playlist.sel = vec![0];
+        pl::run(&mut app, pl::Cmd::Copy);
+        touch_hold(&mut app, &mut c, empty.0, empty.1);
+        let popup = app.state.playlist.popup.clone().expect("long-press on empty grid opens the Paste menu");
+        assert_eq!(popup.items.len(), 1, "only Paste");
+        assert_eq!(popup.items[0].label, "Paste");
+        assert!(popup.items[0].enabled, "something is copied");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the hold still paints nothing");
+        app.state.playlist.popup = None;
+        // A real drag still moves a clip (and opens no menu): paste a second clip and drag it —
+        // dragging the first clip would double-click it (it was pressed above, inside 450 ms)
+        // and open the piano roll instead.
+        let bar = 4 * u32::from(app.state.project.ppq);
+        pl::run(&mut app, pl::Cmd::PasteAt(4 * bar, 2));
+        assert_eq!(pl::clips(&app.state).len(), 2, "the paste lands");
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let second = pl::clips(&app.state)[1];
+        let body = g.body(&second);
+        let (sx, sy) = (body.cx(), body.cy());
+        app.touch_press = true;
+        app.mouse_move(sx, sy);
+        app.mouse_down();
+        app.touch_press = false;
+        app.mouse_move(sx + g.bar_w, sy);
+        app.mouse_up();
+        assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
+        assert_eq!(pl::clips(&app.state)[1].position, 5 * bar, "one bar later");
+        assert_eq!(pl::clips(&app.state)[0], orig, "the original stays");
+    }
+
+    /// A mouse right-click on the playlist keeps the tool's own behaviour and opens no menu:
+    /// a move in Select, the Delete tool while held in Draw.
+    #[test]
+    fn mouse_right_click_on_a_playlist_clip_opens_no_menu() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        // Select first: the right button moves like the left, and the clip survives it.
+        app.state.playlist.tool = pl::PlTool::Select;
+        app.mouse_move(on_clip.0, on_clip.1);
+        app.mouse_down_right();
+        app.mouse_up();
+        assert!(app.state.playlist.popup.is_none(), "mouse right-click in Select opens no menu");
+        assert_eq!(pl::clips(&app.state).len(), 1, "the clip survives a Select right-click");
+        // Draw: no menu either (the right button is the Delete tool while held).
+        app.state.playlist.tool = pl::PlTool::Draw;
+        app.mouse_move(on_clip.0, on_clip.1);
+        app.mouse_down_right();
+        app.mouse_up();
+        assert!(app.state.playlist.popup.is_none(), "mouse right-click in Draw opens no menu");
+    }
+
+    /// A touch long-press on a piano note (Draw tool) opens the menu and leaves the note alone:
+    /// the press starts a move, not an erase, and the hold takes nothing. A hold on empty grid
+    /// in Draw takes back the note the press drew, and opens no menu.
+    #[test]
+    fn touch_long_press_on_a_piano_note_keeps_the_note() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state);
+        let mine = |app: &App| -> Vec<Note> { piano::notes(&app.state).iter().filter(|n| Some(n.channel) == ch).copied().collect() };
+        let g = app.piano_geom().unwrap();
+        let row = |k: i32| g.y_of(k) + 8.0;
+        let click = |app: &mut App, c: &mut Canvas, x: f32, y: f32| {
+            app.mouse_move(x, y);
+            app.mouse_down();
+            app.mouse_up();
+            frame(app, c, None);
+        };
+        // Draw a note on C5 at tick 0 (Draw is the default tool).
+        click(&mut app, &mut c, g.x_of(0.0) + 2.0, row(60));
+        assert_eq!(mine(&app).len(), 1);
+        let orig = mine(&app)[0];
+        // Hold on the note: the menu opens, the note stays.
+        touch_hold(&mut app, &mut c, g.x_of(10.0), row(60));
+        let popup = app.state.playlist.popup.clone().expect("long-press on a note opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(mine(&app), vec![orig], "the note stays");
+        app.state.playlist.popup = None;
+        // Hold on empty grid in Draw: the note the press drew is taken back, no menu, no new note.
+        touch_hold(&mut app, &mut c, g.x_of(200.0), row(60));
+        assert!(app.state.playlist.popup.is_none(), "empty grid in Draw opens no menu");
+        assert_eq!(mine(&app), vec![orig], "the press's note is taken back");
     }
 
     /// Ctrl+B with a time selection (spec: ui/piano-roll.md §9, §10): the copies move by the range's length, keeping
