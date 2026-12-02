@@ -17,7 +17,7 @@ use os_dsp::psola::{self, Controls, Note, PitchTrack};
 use os_model::ClipSource;
 use os_ui::Rect;
 
-use crate::app::{App, State};
+use crate::app::App;
 
 /// The longest sample analysed (seconds): the MPCS limit — a longer sample is analysed from its start.
 pub const MAX_SECS: f64 = 90.0;
@@ -40,11 +40,26 @@ pub const SIZE: (f32, f32) = (720.0, 480.0);
 /// The keys strip's width (logical px).
 pub const KEYS_W: f32 = 46.0;
 /// The toolbar's button widths, in order: Flatten cycle, Datarin, -1, +1, Harmony cycle,
-/// Buat Harmoni, Pasang ke Track, Pasang MIDI. The toolbar wraps to a second row when the
-/// dialog is too narrow for one (see `tool_rows`).
-pub const TOOL_WS: [f32; 8] = [52.0, 64.0, 26.0, 26.0, 52.0, 92.0, 118.0, 92.0];
+/// Buat Harmoni, Pasang ke Track, Pasang MIDI, Play/Stop. The toolbar wraps to a second row
+/// when the dialog is too narrow for one (see `tool_rows`).
+pub const TOOL_WS: [f32; 9] = [52.0, 64.0, 26.0, 26.0, 52.0, 92.0, 118.0, 92.0, 36.0];
 /// The status line's height at the bottom (logical px).
 pub const STATUS_H: f32 = 24.0;
+
+/// A preview playing inside the dialog: when it started and how long the corrected audio is.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewPlay {
+    pub started: std::time::Instant,
+    pub secs: f64,
+}
+
+impl PreviewPlay {
+    /// The seconds into the preview, if it is still playing.
+    pub fn pos(&self) -> Option<f64> {
+        let e = self.started.elapsed().as_secs_f64();
+        (e < self.secs).then_some(e)
+    }
+}
 
 /// What the dialog is busy with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +100,8 @@ pub struct PitchCorrectUi {
     pub harmony: i32,
     /// The flatten target (MIDI note).
     pub flatten: i32,
+    /// A preview of the corrected audio playing inside the dialog, if any.
+    pub playing: Option<PreviewPlay>,
     pub busy: Option<Busy>,
     pub message: Option<String>,
     /// The view: seconds at the grid's left edge, px per second, the top MIDI note, px per semitone.
@@ -117,6 +134,7 @@ impl Default for PitchCorrectUi {
             selected: None,
             harmony: 7,
             flatten: 48,
+            playing: None,
             busy: None,
             message: None,
             view_t: 0.0,
@@ -245,6 +263,37 @@ impl PitchCorrectUi {
             None => Vec::new(),
         };
     }
+
+    /// The preview's position in seconds, if one is playing.
+    pub fn preview_pos(&self) -> Option<f64> {
+        self.playing.and_then(|p| p.pos())
+    }
+
+    /// Pinch-zoom the time axis around grid x `x` (like the playlist): the time under the
+    /// fingers stays put.
+    pub fn zoom_time(&mut self, factor: f32, x: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let g = self.grid_rect();
+        let t = self.secs_of(x);
+        self.px_per_sec = (self.px_per_sec * factor).clamp(10.0, 2000.0);
+        self.view_t = (t - (x - g.x) as f64 / self.px_per_sec as f64).max(0.0);
+    }
+
+    /// A semitone's row in the keys strip, aligned with its note block on the grid (the old
+    /// keys were half a row off the blocks).
+    pub fn key_row_rect(&self, midi: i32) -> Rect {
+        let k = self.keys_rect();
+        Rect::new(k.x, self.y_of(midi as f64 + 0.5), k.w, self.px_per_note)
+    }
+
+    /// A black key's rect: narrower than the strip (about three fifths of its width, from the
+    /// strip's left edge, as a piano roll draws it) and on its own semitone's row.
+    pub fn black_key_rect(&self, midi: i32) -> Rect {
+        let r = self.key_row_rect(midi);
+        Rect::new(r.x, r.y, (KEYS_W * 0.62).round(), r.h)
+    }
 }
 
 /// A finished analysis: the track, the notes, the waveform peaks and the samples to render from.
@@ -270,6 +319,9 @@ pub enum JobDone {
     Analyzed(Option<AnalyzeDone>),
     /// One entry per rendered layer (corrected audio, or each harmony layer); empty when the render failed.
     Rendered(Vec<RenderDone>),
+    /// A preview render finished: one entry (the preview WAV), empty when the render failed.
+    /// The dialog plays it instead of placing a clip.
+    Previewed(Vec<RenderDone>),
 }
 
 /// A running job.
@@ -377,7 +429,8 @@ fn analyze(path: &str) -> Option<AnalyzeDone> {
 }
 
 /// Start a render on a thread: each `(notes, label)` becomes one WAV file in the output folder.
-fn start_render(left: Vec<f32>, right: Vec<f32>, rate: u32, track: PitchTrack, layers: Vec<(Vec<Note>, String)>, stem: String) -> Job {
+/// A preview render reports `JobDone::Previewed` instead, so the dialog can play it.
+fn start_render(left: Vec<f32>, right: Vec<f32>, rate: u32, track: PitchTrack, layers: Vec<(Vec<Note>, String)>, stem: String, preview: bool) -> Job {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -391,7 +444,7 @@ fn start_render(left: Vec<f32>, right: Vec<f32>, rate: u32, track: PitchTrack, l
                 out.push(RenderDone { path: path.to_string_lossy().into_owned(), label });
             }
         }
-        let _ = tx.send(Some(JobDone::Rendered(out)));
+        let _ = tx.send(Some(if preview { JobDone::Previewed(out) } else { JobDone::Rendered(out) }));
     });
     Job { rx }
 }
@@ -416,8 +469,10 @@ pub enum PCAct {
     PlaceMidi,
     /// Press on a note's block: select it and start dragging its target.
     Note(usize),
-    /// Press on the empty grid: deselect.
+    /// Press on the empty grid: deselect (and start panning the view on drag).
     Grid,
+    /// Play the corrected audio inside the dialog (again: stop it).
+    PlayToggle,
 }
 
 /// Open the corrector on audio clip `i`: the dialog opens and the sample is analysed on its thread.
@@ -440,6 +495,9 @@ pub fn open_from_clip(app: &mut App, i: usize) -> String {
     }
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sample".into());
     let ch_index = chan.index;
+    // A preview playing in the dialog ends before the state is replaced, or its audio
+    // would keep ringing with nowhere to stop it from.
+    app.stop_pitch_preview();
     let pc = &mut app.state.pitch_correct;
     *pc = PitchCorrectUi { clip: i, ch: ch_index, name: name.clone(), path: path.clone(), busy: Some(Busy::Analyzing), ..Default::default() };
     app.state.pitch_correct_job = Some(start_analyze(path));
@@ -528,11 +586,29 @@ impl App {
                 self.state.message = Some(format!("Placed {}", labels.join(", ")));
                 self.invalidate();
             }
+            JobDone::Previewed(layers) => {
+                self.state.pitch_correct.busy = None;
+                if layers.is_empty() {
+                    self.state.message = Some("The preview render failed".into());
+                    self.invalidate();
+                    return;
+                }
+                // Play the render once on the preview stream, from the start: the playhead
+                // follows it in the tick, and the dialog's Stop (or closing it) ends it.
+                let path = layers[0].path.clone();
+                let secs = self.state.pitch_correct.secs();
+                let p = crate::app::preview_project(&path);
+                self.transport.preview_for(p, None);
+                self.state.pitch_correct.playing = Some(PreviewPlay { started: std::time::Instant::now(), secs });
+                self.state.message = Some("Playing preview...".into());
+                self.invalidate();
+            }
         }
     }
 
-    /// Render the correction (or a harmony layer) on a thread; the clips land when it finishes.
-    fn render_now(&mut self, harmony: bool) {
+    /// Render the correction (or a harmony layer) on a thread; the clips land when it finishes,
+    /// or — for a preview — the dialog plays it.
+    fn render_now(&mut self, harmony: bool, preview: bool) {
         if self.state.pitch_correct.busy.is_some() {
             self.state.message = Some("A pitch job is already running".into());
             self.invalidate();
@@ -566,6 +642,16 @@ impl App {
                     Busy::Harmony,
                     format!("Rendering harmony {sign}{}...", pc.harmony),
                 )
+            } else if preview {
+                (
+                    pc.left.clone(),
+                    pc.right.clone(),
+                    pc.rate,
+                    pc.notes.clone(),
+                    stem,
+                    Busy::Rendering,
+                    "Rendering preview...".into(),
+                )
             } else {
                 (
                     pc.left.clone(),
@@ -578,17 +664,33 @@ impl App {
                 )
             }
         };
-        let label = if harmony {
+        let label = if preview {
+            "preview".to_string()
+        } else if harmony {
             let h = self.state.pitch_correct.harmony;
             format!("{}{}", if h >= 0 { "+" } else { "" }, h)
         } else {
             "corrected".to_string()
         };
-        let job = start_render(left, right, rate, track, vec![(notes, label)], stem);
+        let job = start_render(left, right, rate, track, vec![(notes, label)], stem, preview);
         self.state.pitch_correct.busy = Some(busy);
         self.state.pitch_correct_job = Some(job);
         self.state.message = Some(msg);
         self.invalidate();
+    }
+
+    /// Play the correction as it is now: render it on a thread, then play the render inside
+    /// the dialog (the preview button toggles this off).
+    fn preview_now(&mut self) {
+        self.render_now(false, true);
+    }
+
+    /// Stop the dialog's preview, if one is playing (the preview stream only: the song keeps playing).
+    pub(crate) fn stop_pitch_preview(&mut self) {
+        if self.state.pitch_correct.playing.is_some() {
+            self.transport.stop_preview();
+            self.state.pitch_correct.playing = None;
+        }
     }
 
     /// Place the corrected notes as a MIDI pattern on the clip's channel (the audio-to-MIDI pattern).
@@ -620,10 +722,19 @@ impl App {
     /// The pitch corrector dialog's actions.
     pub(crate) fn pitch_act(&mut self, a: PCAct) {
         match a {
-            PCAct::MakeHarmony => return self.render_now(true),
-            PCAct::PlaceAudio => return self.render_now(false),
+            PCAct::MakeHarmony => return self.render_now(true, false),
+            PCAct::PlaceAudio => return self.render_now(false, false),
             PCAct::PlaceMidi => return self.place_pitch_midi(),
+            PCAct::PlayToggle => {
+                if self.state.pitch_correct.playing.is_some() {
+                    self.stop_pitch_preview();
+                    self.state.message = Some("Preview stopped".into());
+                } else {
+                    self.preview_now();
+                }
+            }
             PCAct::Close => {
+                self.stop_pitch_preview();
                 self.state.hide(crate::app::Win::Pitch);
             }
             PCAct::Note(idx) => {
@@ -634,7 +745,12 @@ impl App {
                 }
             }
             PCAct::Grid => {
+                let (t0, top0) = {
+                    let pc = &self.state.pitch_correct;
+                    (pc.view_t, pc.top_note)
+                };
                 self.state.pitch_correct.selected = None;
+                self.drag = Some(crate::app::Drag::PitchPan { x0: self.mouse.0, y0: self.mouse.1, t0, top0 });
             }
             PCAct::Flatten => {
                 let t = self.state.pitch_correct.flatten;

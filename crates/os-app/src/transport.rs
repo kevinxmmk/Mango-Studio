@@ -406,6 +406,8 @@ enum Cmd {
     /// An instrument's editor opened or the last one closed (`Transport::listen`).
     Listen(bool),
     Stop,
+    /// Stop only the preview stream (the pitch corrector's preview): the song keeps playing.
+    StopPreview,
     /// Render with the hosted plugins and write the files (FILE > Export): project, mode, sample rate, the export.
     Export(Box<Project>, PlayMode, u32, Box<crate::export::Job>),
     /// The audio settings changed: move the playback to a new stream, close the live and preview streams.
@@ -720,6 +722,11 @@ impl Transport {
         self.shared.state.store(STOPPED, Ordering::Release);
         self.shared.rewind(0.0);
         let _ = self.tx.send(Cmd::Stop);
+    }
+
+    /// Stop only the preview stream (the pitch corrector's preview): the song keeps playing.
+    pub fn stop_preview(&self) {
+        let _ = self.tx.send(Cmd::StopPreview);
     }
 
     /// A view of the playback's state, position and tempo for another thread (the MIDI master clock, `crate::midi_out`).
@@ -1653,6 +1660,13 @@ fn audio_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, latest: Arc<Mutex<Option
                     s.ctl.paused.store(false, Ordering::Relaxed);
                     s.feed.wake();
                 }
+            }
+            Ok(Cmd::StopPreview) => {
+                // Only the preview stream goes: the song session and the live stream keep playing.
+                if let Some(s) = preview.take() {
+                    retire(s, &mut closing);
+                }
+                preview_until = None;
             }
             Ok(Cmd::Stop) => {
                 // Everything fades out and goes; then the instruments and the effects are reset, so no tail rings on

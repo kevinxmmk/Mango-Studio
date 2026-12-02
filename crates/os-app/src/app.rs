@@ -926,6 +926,9 @@ pub enum Drag {
     /// A note block in the pitch corrector's grid, held: its target pitch follows the finger (`y0` the press y,
     /// `target0` the note's target at it).
     PitchNote { idx: usize, y0: f32, target0: f64 },
+    /// An empty part of the pitch corrector's grid, held: the view pans with the finger (`t0` /
+    /// `top0` the view at the press).
+    PitchPan { x0: f32, y0: f32, t0: f64, top0: f64 },
     /// The Limit dialog's keys held (either button): the key under the mouse becomes the green key; its name strip held:
     /// range end `high` (else the low one) follows; its scroll bar's handle held `dx` px right of its left edge (spec:
     /// ui/piano-limit.md §1, §5).
@@ -4454,6 +4457,24 @@ impl App {
                 self.pitch_correct_done(done);
             }
         }
+        // The pitch corrector's preview playhead: advance it, follow it with the grid when it
+        // leaves the view, and stop when the preview ends.
+        if self.state.pitch_correct.playing.is_some() {
+            let pc = &mut self.state.pitch_correct;
+            if let Some(pos) = pc.preview_pos() {
+                let g = pc.grid_rect();
+                if pos >= pc.secs() {
+                    pc.playing = None;
+                    self.transport.stop_preview();
+                    self.state.message = Some("Preview finished".into());
+                } else if pc.x_of(pos) > g.right() {
+                    pc.view_t = pos;
+                }
+                self.damage_win(Win::Pitch);
+            } else {
+                self.state.pitch_correct.playing = None;
+            }
+        }
         // CPU panel (spec: ui/main-window.md §13) and the Plugin performance monitor: a reading at the panel's refresh
         // rate.
         let now = std::time::Instant::now();
@@ -6140,6 +6161,12 @@ impl App {
                             pc.refresh_curve();
                         }
                     }
+                    self.damage_win(Win::Pitch);
+                }
+                Drag::PitchPan { x0, y0, t0, top0 } => {
+                    let pc = &mut self.state.pitch_correct;
+                    pc.view_t = (t0 - f64::from(x - x0) / f64::from(pc.px_per_sec)).max(0.0);
+                    pc.top_note = (top0 + f64::from(y - y0) / f64::from(pc.px_per_note)).clamp(36.0, 120.0);
                     self.damage_win(Win::Pitch);
                 }
                 Drag::MonParam(i) => {
@@ -7940,6 +7967,14 @@ impl App {
             self.invalidate();
             return;
         }
+        let pitch_area = matches!(area, Some(Action::Pitch(crate::pitch_correct::PCAct::Grid)) | Some(Action::Pitch(crate::pitch_correct::PCAct::Note(_))));
+        if pitch_area {
+            // The pitch corrector's grid zooms its time axis around the fingers, like the
+            // playlist (the dialog had no pinch at all: two fingers did nothing in it).
+            self.state.pitch_correct.zoom_time(factor, x);
+            self.damage_win(Win::Pitch);
+            return;
+        }
         let piano_area = matches!(
             area,
             Some(Action::PianoRuler | Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoKeys | Action::PianoVelocity)
@@ -9710,6 +9745,13 @@ impl App {
                 self.damage_win(Win::PianoRoll);
             }
             Action::CloseWin(Win::Pitch) => {
+                // Closing the dialog stops a preview playing in it, or it would keep ringing
+                // with no button left to stop it from. (Inlined here: `s` already borrows
+                // the state, so the `stop_pitch_preview` helper cannot take `&mut self`.)
+                if s.pitch_correct.playing.is_some() {
+                    self.transport.stop_preview();
+                    s.pitch_correct.playing = None;
+                }
                 s.hide(Win::Pitch);
                 self.invalidate();
             }
@@ -13750,6 +13792,9 @@ mod tests {
         pc.ch = app.state.project.channels[0].index;
         pc.track = Some(PitchTrack { sr: 44100, hop: 1024, f0: vec![440.0f32; 100], rms: vec![0.5f32; 100], env: vec![0.5f32; 100] });
         pc.notes = vec![Note::new(0, 50, 69.0, 69.0), Note::new(50, 100, 72.0, 72.0)];
+        // The sample itself, so `fit_view` scales the time axis to the real length (its
+        // `secs()` reads `mono`; without it the view would zoom to a 0.1 s floor).
+        pc.mono = vec![0.0f32; 100 * 1024];
         pc.fit_view();
         pc.refresh_curve();
         app
@@ -13872,13 +13917,150 @@ mod tests {
         let pc = &app.state.pitch_correct;
         let rows = pc.tool_rows();
         assert!(rows.len() >= 2, "the toolbar wraps on a narrow dialog: {} rows", rows.len());
-        assert_eq!(rows.iter().map(|r| r.len()).sum::<usize>(), 8, "all eight buttons are laid out");
+        assert_eq!(rows.iter().map(|r| r.len()).sum::<usize>(), 9, "all nine toolbar items are laid out");
         let r = pc.rect();
         for (ri, row) in rows.iter().enumerate() {
             for &(bx, w) in row {
                 let b = Rect::new(r.x + bx, r.y + 30.0 + ri as f32 * 26.0, w, 22.0);
                 assert!(b.x >= r.x && b.right() <= r.right() && b.y >= r.y && b.bottom() <= r.bottom(), "button inside the dialog: {b:?} in {r:?}");
             }
+        }
+    }
+
+    /// A two-finger pinch inside the pitch dialog zooms its grid's time axis around the
+    /// midpoint, like the playlist (the dialog had no pinch at all).
+    #[test]
+    fn pitch_dialog_pinch_zooms_the_time_axis() {
+        let Ok(mut c) = Canvas::new(873, 393, 1.0) else { return };
+        let mut app = pitch_dialog();
+        frame(&mut app, &mut c, None);
+        app.open_pitch();
+        frame(&mut app, &mut c, None);
+        let g = app.state.pitch_correct.grid_rect();
+        let (x, y) = (g.cx(), g.cy());
+        let pps = app.state.pitch_correct.px_per_sec;
+        let t = app.state.pitch_correct.secs_of(x);
+        app.pinch_zoom(2.0, x, y);
+        assert!((app.state.pitch_correct.px_per_sec - (pps * 2.0).clamp(10.0, 2000.0)).abs() < 0.01, "twice as wide");
+        assert!((app.state.pitch_correct.secs_of(x) - t).abs() < 0.01, "the time under the midpoint stays put");
+        app.pinch_zoom(0.5, x, y);
+        assert!((app.state.pitch_correct.px_per_sec - pps).abs() < 0.01, "and back out to where it was");
+    }
+
+    /// The keys strip is a piano: black keys are narrower than the strip and sit on their own
+    /// semitone rows, and a key row lines up with its note block's row (the old strip drew
+    /// every key full-width, half a row off, so it read as plain grey blocks).
+    #[test]
+    fn pitch_dialog_piano_keys_line_up_with_the_notes() {
+        let app = pitch_dialog();
+        let pc = &app.state.pitch_correct;
+        let white = pc.key_row_rect(60);
+        let black = pc.black_key_rect(61);
+        assert!(black.w < white.w, "a black key is narrower than the strip: {black:?} vs {white:?}");
+        assert!((black.x - white.x).abs() < 0.01, "the black key starts at the strip's left edge");
+        assert!((white.cy() - pc.y_of(60.0)).abs() < 0.01, "the C4 key row is centred on C4: {} vs {}", white.cy(), pc.y_of(60.0));
+        assert!((black.cy() - pc.y_of(61.0)).abs() < 0.01, "the C#4 key row is centred on C#4");
+    }
+
+    /// Dragging the empty grid pans the view: time follows the finger sideways, pitch rows
+    /// follow it vertically — after zooming in, the user can move around the grid.
+    #[test]
+    fn pitch_dialog_grid_pans_on_a_drag() {
+        use crate::pitch_correct::PCAct;
+        let mut app = pitch_dialog();
+        let pc = &app.state.pitch_correct;
+        let (t0, top0) = (pc.view_t, pc.top_note);
+        let pps = pc.px_per_sec;
+        let ppn = pc.px_per_note;
+        app.mouse = (200.0, 200.0);
+        app.pitch_act(PCAct::Grid);
+        assert!(matches!(app.drag, Some(Drag::PitchPan { .. })), "the grid press starts a pan");
+        assert_eq!(app.state.pitch_correct.selected, None, "the grid press deselects");
+        app.mouse_move(200.0 - pps, 200.0 + ppn);
+        let pc = &app.state.pitch_correct;
+        assert!((pc.view_t - (t0 + 1.0)).abs() < 0.01, "one second later in view: {t0} -> {}", pc.view_t);
+        assert!((pc.top_note - (top0 + 1.0)).abs() < 0.01, "one row down: {top0} -> {}", pc.top_note);
+    }
+
+    /// Play in the dialog renders the correction as it is now and plays it inside the dialog:
+    /// the playhead moves, Stop ends it, and closing the dialog ends it too.
+    #[test]
+    fn pitch_dialog_play_previews_the_correction() {
+        use crate::pitch_correct::PCAct;
+        use crate::playlist as pl;
+        let path = std::env::temp_dir().join(format!("os_pitch_play_{}.wav", std::process::id()));
+        write_sine_wav(&path, 440.0, 1.0);
+        let preview_path = crate::pitch_correct::out_dir().map(|d| d.join(format!("os_pitch_play_{} preview.wav", std::process::id())));
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        let clip = pl::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
+        let menu = pl::clip_menu(&app.state, clip, 0.0, 0.0);
+        let idx = menu.items.iter().position(|it| it.label == "Pitch corrector").expect("the entry");
+        app.state.playlist.popup = Some(menu);
+        frame(&mut app, &mut c, None);
+        let item = hit_rect(&app, &Action::PlPopup(idx));
+        click(&mut app, &mut c, item);
+        assert!(app.state.shown(Win::Pitch), "the dialog opened");
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state.pitch_correct_job.is_none(), "the analysis finished");
+        assert_eq!(app.state.pitch_correct.notes.len(), 1, "one steady note");
+        // Drag the note up two semitones, so the preview must sound B4, not the sung A4.
+        let ppn = app.state.pitch_correct.px_per_note;
+        app.drag = Some(Drag::PitchNote { idx: 0, y0: 200.0, target0: 69.0 });
+        app.mouse_move(100.0, 200.0 - 2.0 * ppn);
+        assert_eq!(app.state.pitch_correct.notes[0].target, 71.0, "two semitones up");
+        // The dragged note corrects fully (the shift curve follows the drag; a real analysis
+        // is not sample-exact, so this is a tolerance, not an exact 2.0).
+        assert!((app.state.pitch_correct.curve[25] - 2.0).abs() < 0.05, "the dragged note corrects fully: {}", app.state.pitch_correct.curve[25]);
+        // Play: the render runs on a thread, then the dialog plays it.
+        frame(&mut app, &mut c, None);
+        let play = hit_rect(&app, &Action::Pitch(PCAct::PlayToggle));
+        click(&mut app, &mut c, play);
+        let mut playing = false;
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct.playing.is_some() {
+                playing = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(playing, "Play started the preview");
+        assert!(app.state.message.as_deref().unwrap_or("").contains("Playing preview"), "{:?}", app.state.message);
+        // The playhead moves while it plays.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        app.tick();
+        let pos = app.state.pitch_correct.preview_pos();
+        assert!(pos.is_some_and(|p| p > 0.0), "the playhead advanced: {pos:?}");
+        // Stop ends it.
+        frame(&mut app, &mut c, None);
+        let stop = hit_rect(&app, &Action::Pitch(PCAct::PlayToggle));
+        click(&mut app, &mut c, stop);
+        assert!(app.state.pitch_correct.playing.is_none(), "Stop ended the preview");
+        // Play again, then close the dialog: nothing keeps ringing.
+        click(&mut app, &mut c, play);
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct.playing.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state.pitch_correct.playing.is_some(), "playing again");
+        let close = hit_rect(&app, &Action::CloseWin(Win::Pitch));
+        click(&mut app, &mut c, close);
+        assert!(!app.state.shown(Win::Pitch), "the X closed the dialog");
+        assert!(app.state.pitch_correct.playing.is_none(), "closing the dialog stopped the preview");
+        let _ = std::fs::remove_file(&path);
+        if let Some(p) = preview_path {
+            let _ = std::fs::remove_file(p);
         }
     }
 

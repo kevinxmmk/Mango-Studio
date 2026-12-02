@@ -59,6 +59,16 @@ fn cycle(ui: &mut Ui, r: Rect, text: &str, act: PCAct, hint: &'static str) {
     kit::combo(ui.c, ui.t, r, text, Font::new(13), kit::State::new(hov, false, false));
 }
 
+/// The Play/Stop button: Play while idle, Stop while a preview plays.
+fn play_button(ui: &mut Ui, r: Rect, playing: bool, enabled: bool) {
+    let t = ui.t;
+    let hov = enabled && ui.hit(r, Action::Pitch(PCAct::PlayToggle), if playing { "Stop the preview" } else { "Play the corrected audio" });
+    super::button_face(ui, r, if hov { Look::Hover } else { Look::Off });
+    let col = if enabled { if hov { t.tx(0xffffff) } else { t.text } } else { t.text_faint };
+    let ir = Rect::new(r.cx() - 6.0, r.cy() - 6.0, 12.0, 12.0);
+    icons::draw(ui.c, if playing { Icon::Stop } else { Icon::Play }, ir, col);
+}
+
 pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     let t = ui.t;
     let p = &s.pitch_correct;
@@ -103,6 +113,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
                 5 => button(ui, r, "Buat Harmoni", PCAct::MakeHarmony, "Render a harmony layer at the chosen interval", has && !busy),
                 6 => button(ui, r, "Pasang ke Track", PCAct::PlaceAudio, "Render the correction and place it as an audio clip", has && !busy),
                 7 => button(ui, r, "Pasang MIDI", PCAct::PlaceMidi, "Place the corrected notes as a MIDI pattern", has && !busy),
+                8 => play_button(ui, r, p.playing.is_some(), has && !busy),
                 _ => unreachable!(),
             }
             i += 1;
@@ -141,25 +152,45 @@ fn draw_grid(ui: &mut Ui, s: &State, g: Rect) {
     };
     let lo = p.midi_of_y(g.bottom());
     let hi = p.midi_of_y(g.y);
-    // The semitone lines (a stronger line on each C) and the keys strip.
+    // The semitone lines (a stronger line on each C).
     let mut m = lo.floor() as i32;
     while (m as f64) <= hi + 1.0 {
         let y = p.y_of(m as f64 + 0.5);
         if y >= g.y && y <= g.bottom() {
             let is_c = m.rem_euclid(12) == 0;
             ui.c.line(g.x, y, g.right(), y, 1.0, t.s(if is_c { 0x3a4043 } else { 0x2a2e30 }));
-            // The keys strip: white keys pale (they were near-invisible dark grey on a phone),
-            // black keys dark, C labelled in dark on the pale key.
-            let ky = p.y_of(m as f64 + 1.0);
-            let kh = p.y_of(m as f64) - ky;
-            let black = matches!(m.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
-            ui.c.fill_rect(Rect::new(g.x - pc::KEYS_W, ky, pc::KEYS_W, kh), t.s(if black { 0x141617 } else { 0x9aa0a6 }));
-            if is_c {
-                label(ui, Font::new(11), g.x - 4.0, ky + kh / 2.0, 1, t.s(0x1e2122), &pitch::note_name(m));
+        }
+        m += 1;
+    }
+    // The keys strip: a piano, as the piano roll draws one — a pale white-key background,
+    // black keys narrower than the strip on their own rows, a separator between white keys,
+    // and the C labels on their rows. The old strip drew every key full-width, so it read as
+    // plain grey blocks, half a row off the note blocks.
+    let keys = p.keys_rect();
+    ui.c.fill_rect(keys, t.s(0x9aa0a6));
+    let mut m = lo.floor() as i32;
+    while (m as f64) <= hi + 1.0 {
+        let black = matches!(m.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
+        if black {
+            let r = p.black_key_rect(m);
+            if r.bottom() >= g.y && r.y <= g.bottom() {
+                ui.c.fill_rect(r, t.s(0x141617));
+            }
+        } else {
+            let r = p.key_row_rect(m);
+            if r.bottom() >= g.y && r.y <= g.bottom() {
+                ui.c.fill_rect(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), t.s(0x7e8289));
+            }
+        }
+        if m.rem_euclid(12) == 0 {
+            let r = p.key_row_rect(m);
+            if r.bottom() >= g.y && r.y <= g.bottom() {
+                label(ui, Font::new(11), g.x - 4.0, r.cy(), 1, t.s(0x1e2122), &pitch::note_name(m));
             }
         }
         m += 1;
     }
+    ui.c.fill_rect(Rect::new(g.x - 1.0, g.y, 1.0, g.h), t.s(0x131718));
     // The waveform behind (the peaks, scaled to the grid's height, centred).
     waveform(ui, p, g, g.x, g.right(), t.s(0x4a5257));
     // The sung pitch curve across the whole grid.
@@ -210,6 +241,13 @@ fn draw_grid(ui: &mut Ui, s: &State, g: Rect) {
         }
         if pts.len() > 1 {
             ui.c.polyline(&pts, 1.5, t.h(RESULT));
+        }
+    }
+    // The preview playhead: an orange line at the playing position, on top of the grid.
+    if let Some(pos) = p.preview_pos() {
+        let x = p.x_of(pos);
+        if x >= g.x && x <= g.right() {
+            ui.c.fill_rect(Rect::new(x - 1.0, g.y, 2.0, g.h), t.h(0xfb9531));
         }
     }
 }
