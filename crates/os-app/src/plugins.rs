@@ -181,7 +181,7 @@ impl Hosted {
         }
     }
 
-    /// Locks the instance to read its whole state (a save, an autosave): between two of its blocks
+    /// Locks the instance to read its whole state (a save, a copy): between two of its blocks
     /// ([`lock_between_blocks`]), else once the audio thread lets go of it. Never fails for want of the moment.
     pub fn lock_for_state(&self) -> Option<std::sync::MutexGuard<'_, dyn os_host::Plugin + 'static>> {
         self.lock_between_blocks().or_else(|| self.plugin.lock().ok())

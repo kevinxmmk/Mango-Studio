@@ -1511,8 +1511,6 @@ pub struct App {
     device_opens: u64,
     /// The project and tempo as last opened, saved or created: anything else has unsaved changes.
     pub(crate) saved: (Project, f64),
-    /// The Autosave timer and the last backup (spec: ui/settings-choices.md "Backup files").
-    pub(crate) backup: crate::backup::Backup,
 }
 
 /// Window-level requests the shell must carry out after an event.
@@ -1741,7 +1739,6 @@ impl App {
             pattern_render: None,
             device_opens: 0,
             saved: (Project::default(), 0.0),
-            backup: Default::default(),
         };
         // The snap settings are program settings, kept in the user folder (spec: ui/global-snap.md §6).
         let snap = crate::snap::load();
@@ -4563,7 +4560,6 @@ impl App {
         self.tooltip_tick(now);
         self.cables_tick(now);
         self.marquee_tick(now);
-        self.backup_tick(now);
         self.work_tick(now);
         self.song_info_tick(now);
         self.auto_close_tick(now);
@@ -5545,8 +5541,7 @@ impl App {
     /// Settings > Project ▸ a time division's value box (`label`, `settings::LIVE_NUMBERS`) moved by `delta` (the
     /// mouse wheel). It stays in its range; a file's value outside it can only move toward it.
     fn settings_number(&mut self, label: &str, delta: i32) -> Option<String> {
-        // The value boxes declared in `crate::prefs` (General ▸ Undo history ▸ Maximum undo levels, File ▸ Backup ▸
-        // Maximum).
+        // The value boxes declared in `crate::prefs` (General ▸ Undo history ▸ Maximum undo levels).
         if let Some(n) = crate::prefs::find_number(label) {
             // Audio ▸ Browser preview track and Metronome track offer "---" and the open project's insert tracks; one
             // past them comes back in range (spec: ui/settings-choices.md "Mixer: Browser preview track").

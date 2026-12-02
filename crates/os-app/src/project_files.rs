@@ -344,6 +344,7 @@ mod tests {
     /// Revert opens the newest backup under the project's own path, as a change; with no backup, a box and nothing else.
     #[test]
     fn revert_opens_the_newest_backup() {
+        use crate::backup::file_name;
         let dir = scratch("revert");
         let bk = dir.join("bk");
         std::fs::create_dir_all(&bk).unwrap();
@@ -357,8 +358,9 @@ mod tests {
         app.state.dialogs.clear();
         assert_eq!(app.state.tempo, 111.0);
         app.state.tempo = 123.0;
-        // Later than the "overwritten on" copy the next save makes now.
-        assert_eq!(app.write_backup(at(12, 31, 23, 59)).map(|r| r.is_ok()), Some(true));
+        app.save_to(song.clone());
+        // A backup file left from before, later than the "overwritten on" copy the next save makes now.
+        std::fs::copy(song.clone(), bk.join(file_name("song", "autosaved", at(12, 31, 23, 59)))).unwrap();
         app.state.tempo = 150.0;
         app.save_to(song.clone());
         app.revert_to_backup();

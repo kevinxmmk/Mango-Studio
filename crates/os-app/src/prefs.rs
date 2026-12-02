@@ -129,21 +129,6 @@ pub const NOTE_NAMES: Combo = Combo { key: "note_names", label: "Note names", ch
 /// General ▸ Language: black keys as sharps of the key below or flats of the key above (`crate::note_names`).
 pub const BLACK_NOTES: Combo = Combo { key: "black_notes", label: "Black notes", choices: &["Sharps - #", "Flats - \u{266d}"], default: 0 };
 
-/// File ▸ Backup: how often the project is backed up (`crate::backup`). Spec: ui/settings-choices.md "Backup files".
-pub const AUTOSAVE: Combo = Combo {
-    key: "autosave",
-    label: "Autosave",
-    choices: &[
-        "Never (just remind every 10 minutes)",
-        "Rarely (every 15 minutes)",
-        "Occasionally (every 10 minutes)",
-        "Regularly (every 5 minutes)",
-        "Frequently (every 5 minutes & before risky operations)",
-        "Very frequently (every minute & before risky operations)",
-    ],
-    default: 2,
-};
-
 /// File ▸ Backup: where backups go. "Save to the project data folder if there is one" writes a project with a data
 /// folder to `<data folder>/Backup` (`crate::data_folder::backup_folder`). Spec: ui/settings-choices.md "Backup files",
 /// ui/data-folder.md §3.
@@ -153,11 +138,6 @@ pub const BACKUP_LOCATION: Combo = Combo {
     choices: &["Always save to the global folder", "Save to the project data folder if there is one"],
     default: 1,
 };
-
-/// File ▸ Backup: the most autosaves kept per project name; after a backup the oldest beyond it are deleted
-/// (`crate::backup::prune`). Lowering it deletes nothing until the next backup. FL's range was not measured: Lemon
-/// Studio's is 1 to 999. Spec: ui/settings-choices.md "Backup files".
-pub const BACKUP_MAXIMUM: Number = Number { key: "backup_maximum", label: "Maximum", min: 1, max: 999, default: 100 };
 
 /// File ▸ Browser: the browser's footer shows the strip with the logo and the app's name; off, the file list reaches
 /// down to the footer (`views::browser::footer_h`). Mango Studio's own setting: FL's browser has no logo strip (issue
@@ -623,14 +603,14 @@ pub const CHECKS: &[&Check] = &[
     &ROLLING_TRIM,
 ];
 /// The declared combos.
-pub const COMBOS: &[&Combo] = &[&MAIN_GUI_SCALING, &POPUPS_SCALING, &NOTE_NAMES, &BLACK_NOTES, &AUTOSAVE, &BACKUP_LOCATION, &STARTUP_PROJECT, &COLORFUL_WAVEFORMS, &ANIMATION_REFRESH_RATE, &TRANSPARENT_WINDOWS, &CURSORS_SCALING, &LEGACY_SCALING, &OPTIMIZE_FOR, &RESAMPLING_QUALITY, &PROJECT_DATA_SIZE_WARNING, &TOOLBARS_SCALING, &ASK_DATA_FOLDER, &VELOCITY_LINK, &RELEASE_LINK, &CONTROLLER_TYPE, &SYNC_TYPE, &ROLLING_BUFFER];
+pub const COMBOS: &[&Combo] = &[&MAIN_GUI_SCALING, &POPUPS_SCALING, &NOTE_NAMES, &BLACK_NOTES, &BACKUP_LOCATION, &STARTUP_PROJECT, &COLORFUL_WAVEFORMS, &ANIMATION_REFRESH_RATE, &TRANSPARENT_WINDOWS, &CURSORS_SCALING, &LEGACY_SCALING, &OPTIMIZE_FOR, &RESAMPLING_QUALITY, &PROJECT_DATA_SIZE_WARNING, &TOOLBARS_SCALING, &ASK_DATA_FOLDER, &VELOCITY_LINK, &RELEASE_LINK, &CONTROLLER_TYPE, &SYNC_TYPE, &ROLLING_BUFFER];
 /// The declared combos no settings page shows (a window of their own does): General ▸ Input ▸ Manage shortcuts' rows
 /// (`crate::shortcuts`). Read by the declaration tests.
 #[cfg_attr(not(test), allow(dead_code))]
 pub const OFF_PAGE_COMBOS: &[&Combo] = &crate::shortcuts::ROWS;
 
 /// The declared value boxes.
-pub const NUMBERS: &[&Number] = &[&MAX_UNDO_LEVELS, &BACKUP_MAXIMUM, &BROWSER_PREVIEW_TRACK, &METRONOME_TRACK, &OMNI_CHANNEL, &MARKER_CHANNEL, &MUTING_CHANNEL];
+pub const NUMBERS: &[&Number] = &[&MAX_UNDO_LEVELS, &BROWSER_PREVIEW_TRACK, &METRONOME_TRACK, &OMNI_CHANNEL, &MARKER_CHANNEL, &MUTING_CHANNEL];
 
 /// General ▸ Input: the editors scroll by the vertical wheel's steps times value / 256 (`crate::scroll_speed`);
 /// Shift+wheel keeps its own step. Spec: ui/settings-choices.md "Input: Vertical and Horizontal scrolling speed".

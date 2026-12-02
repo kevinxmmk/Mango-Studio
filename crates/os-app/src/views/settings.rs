@@ -906,7 +906,6 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
             let user = os_paths::user_dir().map(|d| format!("{}{}", d.display(), std::path::MAIN_SEPARATOR)).unwrap_or_default();
             vec![
                 g("Backup", vec![
-                    pair(combo("Occasionally (every 10 minutes)", 336.0, "Autosave"), ValueR(crate::prefs::BACKUP_MAXIMUM.label, crate::prefs::number_text(&crate::prefs::BACKUP_MAXIMUM))),
                     combo("Save to the project data folder if there is one", 336.0, "Location"),
                 ]),
                 g("Plugins", vec![

@@ -743,11 +743,6 @@ impl ApplicationHandler for Shell {
             layout::save_main(m);
         }
         layout::save(&self.app.state);
-        // Stopped by a signal with changes unsaved: nobody was asked, so they go to a backup.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if stop_signal::asked() && self.app.unsaved() {
-            let _ = self.app.write_backup(chrono::Local::now().naive_local());
-        }
         #[cfg(target_os = "macos")]
         {
             if os_host::guard::tripped() {

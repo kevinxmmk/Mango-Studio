@@ -740,8 +740,8 @@ mod tests {
     /// playlist; "Link to controller..." is ticked while a clip drives the parameter or a controller is linked to it.
     /// Set... is one undo step, "Plugin parameter": Ctrl+Z puts the parameter back, redo sets it again; a pick of the
     /// value it has makes none (OS, `history::param`).
-    /// A plugin parameter set from the app makes the project unsaved, as its state is saved with it; a copy written (an
-    /// autosave) leaves it so, saving clears it.
+    /// A plugin parameter set from the app makes the project unsaved, as its state is saved with it; a copy written (a
+    /// backup copy) leaves it so, saving clears it.
     #[test]
     fn a_plugin_parameter_change_is_unsaved() {
         let (mut a, key) = eq_app();
