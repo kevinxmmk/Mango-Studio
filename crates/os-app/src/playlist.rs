@@ -346,6 +346,8 @@ pub enum Cmd {
     ClipPreview(usize),
     /// The audio clip's menu's Convert to MIDI (issue #64): the clip's sample's pitches become a new pattern's notes.
     ClipToMidi(usize),
+    /// The audio clip's menu's Pitch corrector: the clip's sample opens in the NewTone-style pitch grid.
+    PitchCorrect(usize),
     /// A picker item's menu (§10a) on an audio or automation clip source: the command and the source's channel index.
     Pick(PickCmd, u16),
     PointDelete(u16, usize),
@@ -2771,6 +2773,8 @@ pub fn clip_menu(s: &State, i: usize, x: f32, y: f32) -> Popup {
             items.push(PItem::new("Reverse (Shift+R)", Cmd::ToggleReverse).mark(Mark::Check(is_rev)));
             // The sampler's pitches as a pattern's notes (issue #64).
             items.push(PItem::new("Convert to MIDI", Cmd::ClipToMidi(i)));
+            // The pitch corrector: the clip's sample opens in the NewTone-style pitch grid.
+            items.push(PItem::new("Pitch corrector", Cmd::PitchCorrect(i)));
         }
     }
     items.push(PItem::new("Select all similar clips", Cmd::ClipSelectSimilar(i)));
@@ -4583,6 +4587,11 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             app.invalidate();
             return Some(m);
         }
+        Cmd::PitchCorrect(i) => {
+            let m = crate::pitch_correct::open_from_clip(app, i);
+            app.invalidate();
+            return Some(m);
+        }
         Cmd::Pick(c, ch) => {
             let m = pick(app, c, ch);
             app.invalidate();
@@ -4765,7 +4774,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             snapshot(s);
             (!delete_space(s)).then(|| "Delete space: make a time selection first (right-drag the ruler)".into())
         }
-        Cmd::Consolidate | Cmd::ExportTracks | Cmd::QuantizeStarts | Cmd::PointValue(..) | Cmd::ClipPreview(_) | Cmd::ClipToMidi(_) | Cmd::TypeIn(_) | Cmd::Reset(_) | Cmd::Remote(_) | Cmd::MidiExt(_) => None,
+        Cmd::Consolidate | Cmd::ExportTracks | Cmd::QuantizeStarts | Cmd::PointValue(..) | Cmd::ClipPreview(_) | Cmd::ClipToMidi(_) | Cmd::PitchCorrect(_) | Cmd::TypeIn(_) | Cmd::Reset(_) | Cmd::Remote(_) | Cmd::MidiExt(_) => None,
         Cmd::StretchMode => {
             s.playlist.stretch = !s.playlist.stretch;
             Some(if s.playlist.stretch { "Stretch mode on: resizing an audio clip stretches it".into() } else { "Stretch mode off".into() })

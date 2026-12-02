@@ -15,6 +15,8 @@
 //! - [`tone`]: the spectral make-up of a sound's stretches, for colourful waveforms.
 //! - [`transients`]: Lemon's transient detector and beat finder (auto slicing, Detect beats).
 //! - [`pitch`]: Lemon's pitch tracker (YIN), for Tesla's Detect pitch regions.
+//! - [`psola`]: manual pitch correction (NewTone-style): the pYIN tracker and the TD-PSOLA pitch shifter
+//!   ported from the MiniDAW WebView's MPCS DSP, for the pitch corrector tool.
 //! - [`curve`]: Image-Line's curves (envelopes, LFOs, maps) as Citrus and Pulp Filter walk them.
 //! - [`num`]: the plugin pages' arithmetic (`single( )`, Round, flushes) and a little-endian state reader.
 //!
@@ -29,6 +31,7 @@ pub mod level;
 pub mod mixer;
 pub mod num;
 pub mod pitch;
+pub mod psola;
 pub mod resample;
 pub mod stretch;
 pub mod tone;

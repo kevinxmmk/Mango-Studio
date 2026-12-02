@@ -34,6 +34,7 @@ pub mod remote_box;
 pub mod export_form;
 pub mod save_form;
 pub mod arpeggiate;
+pub mod pitch_correct;
 pub mod strum;
 pub mod piano_dlg;
 pub mod tapper;
@@ -276,6 +277,7 @@ pub fn paint(ui: &mut Ui, s: &State, f: &FrameInfo) -> usize {
             Win::Touch => ui.part(Seg::Win(win), a, |ui| touch::paint(ui, s, f)),
             Win::Strum => ui.part(Seg::Win(win), a, |ui| strum::paint(ui, s, f)),
             Win::Arp => ui.part(Seg::Win(win), a, |ui| arpeggiate::paint(ui, s, f)),
+            Win::Pitch => ui.part(Seg::Win(win), a, |ui| pitch_correct::paint(ui, s, f)),
             Win::PianoDlg => ui.part(Seg::Win(win), a, |ui| piano_dlg::paint(ui, s, f)),
             _ => {}
         }
@@ -362,6 +364,7 @@ pub fn paint_area(s: &State, w: Win) -> Rect {
         Win::Touch => touch::bounds(s),
         Win::Strum => strum::bounds(s),
         Win::Arp => arpeggiate::bounds(s),
+        Win::Pitch => pitch_correct::bounds(s),
         Win::PianoDlg => piano_dlg::bounds(s),
         w => s.win_rect(w),
     }

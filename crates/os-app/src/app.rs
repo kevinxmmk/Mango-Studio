@@ -47,6 +47,8 @@ pub enum Win {
     /// The piano roll's Flam, Flip and Scale levels dialogs, one at a time (spec: ui/piano-flam.md, ui/piano-flip.md,
     /// ui/piano-level-scaling.md).
     PianoDlg,
+    /// The pitch corrector's editor dialog (NewTone-style pitch grid).
+    Pitch,
     /// A docked hosted-plugin window (a native child window; rack row), stacked with the drawn windows.
     Hosted(usize),
 }
@@ -213,6 +215,7 @@ pub enum Action {
     Strum(crate::strum::Act),
     /// The Arpeggiate dialog's buttons, switches and menus (spec: ui/piano-arpeggiate.md).
     Arp(crate::arpeggiate::Act),
+    Pitch(crate::pitch_correct::PCAct),
     /// The Flam, Flip and Scale levels dialogs' switches and buttons (spec: as `Win::PianoDlg`).
     PianoDlg(crate::piano_dlg::Act),
     /// Monitor debug panel: a slider (index into `monitor::PARAMS`), Reset, Save, Close.
@@ -917,6 +920,9 @@ pub enum Drag {
     BrowserScroll { y0: f32, scroll0: f32, item: Option<views::browser::Item>, label: String, m0: (f32, f32) },
     /// A press on a track's equaliser graph `g`: band `band` follows the cursor.
     EqGraph { track: u16, band: u8, g: Rect },
+    /// A note block in the pitch corrector's grid, held: its target pitch follows the finger (`y0` the press y,
+    /// `target0` the note's target at it).
+    PitchNote { idx: usize, y0: f32, target0: f64 },
     /// The Limit dialog's keys held (either button): the key under the mouse becomes the green key; its name strip held:
     /// range end `high` (else the low one) follows; its scroll bar's handle held `dx` px right of its left edge (spec:
     /// ui/piano-limit.md §1, §5).
@@ -1096,6 +1102,9 @@ pub struct State {
     pub fx_param_scroll: f32,
     /// The audio-to-MIDI conversion running (issue #64): the clip's sample is being analysed on its thread.
     pub pitch_job: Option<crate::pitch_job::Job>,
+    /// The pitch corrector's editor dialog and its running job (analysis or render on its thread).
+    pub pitch_correct: crate::pitch_correct::PitchCorrectUi,
+    pub pitch_correct_job: Option<crate::pitch_correct::Job>,
     /// The plugin window was moved by hand: it reopens there instead of next to the rack (spec: ui/channel-rack.md
     /// "Left click").
     pub plugin_moved: bool,
@@ -1531,6 +1540,8 @@ impl App {
                 plugin_fx: None,
                 fx_param_scroll: 0.0,
                 pitch_job: None,
+                pitch_correct: Default::default(),
+                pitch_correct_job: None,
                 plugin_moved: false,
                 plugin_pos: (560.0, 260.0),
                 selected_channel: 0,
@@ -2101,7 +2112,7 @@ impl App {
             self.invalidate();
             return;
         }
-        let tool = |w: &Win| matches!(w, Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg);
+        let tool = |w: &Win| matches!(w, Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch);
         if let Some(&w) = self.state.z.last().filter(|w| !self.state.no_focus && tool(w)) {
             self.act(Action::CloseWin(w));
             self.invalidate();
@@ -3213,7 +3224,7 @@ impl App {
             .iter()
             .skip_while(|&&w| w != Win::Playlist)
             .skip(1)
-            .filter(|w| matches!(w, Win::Mixer | Win::PianoRoll | Win::ChannelRack | Win::Plugin | Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg))
+            .filter(|w| matches!(w, Win::Mixer | Win::PianoRoll | Win::ChannelRack | Win::Plugin | Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch))
             .map(|&w| Cover { bounds: self.win_bounds(w).outset(1.0), win: Some(w), solid: self.win_solid(w) })
             .collect();
         if !s.toolbar.hidden {
@@ -3243,6 +3254,7 @@ impl App {
             Win::Strum => Some(views::strum::rect(s)),
             Win::Arp => Some(views::arpeggiate::rect(s)),
             Win::PianoDlg => Some(views::piano_dlg::rect(s)),
+            Win::Pitch => Some(views::pitch_correct::rect(s)),
             w => {
                 let ws = &s.wins[w.slot()?];
                 let r = s.win_rect(w);
@@ -3671,8 +3683,9 @@ impl App {
 
         // --- LEVEL 4: Sub-windows (Mixer, Piano Roll, Perf, Tapper) when frontmost ---
         match self.state.z.last().copied() {
-            // The piano roll's tool dialogs (Chop, Strum, Arpeggiate, ...): closed as their own close button does.
-            Some(w @ (Win::Strum | Win::Arp | Win::PianoDlg)) => {
+            // The piano roll's tool dialogs (Chop, Strum, Arpeggiate, ...) and the pitch corrector: closed as their
+            // own close button does.
+            Some(w @ (Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch)) => {
                 self.act(Action::CloseWin(w));
                 return true;
             }
@@ -4150,6 +4163,7 @@ impl App {
             Win::Strum => self.damage_rect(views::strum::bounds(&self.state)),
             Win::Arp => self.damage_rect(views::arpeggiate::bounds(&self.state)),
             Win::PianoDlg => self.damage_rect(views::piano_dlg::bounds(&self.state)),
+            Win::Pitch => self.damage_rect(views::pitch_correct::bounds(&self.state)),
             Win::Playlist | Win::Mixer | Win::PianoRoll => self.damage_rect(self.state.win_area(w)),
             _ => self.invalidate(),
         }
@@ -4428,6 +4442,13 @@ impl App {
             if let Some(done) = job.tick() {
                 self.state.pitch_job = None;
                 self.pitch_done(done);
+            }
+        }
+        // The pitch corrector: a finished analysis fills the dialog, a finished render places its clips.
+        if let Some(job) = self.state.pitch_correct_job.as_mut() {
+            if let Some(done) = job.tick() {
+                self.state.pitch_correct_job = None;
+                self.pitch_correct_done(done);
             }
         }
         // CPU panel (spec: ui/main-window.md §13) and the Plugin performance monitor: a reading at the panel's refresh
@@ -6089,6 +6110,18 @@ impl App {
                     self.damage_eq();
                     self.damage_band(HINT_RECT);
                 }
+                Drag::PitchNote { idx, y0, target0 } => {
+                    let pc = &mut self.state.pitch_correct;
+                    if let Some(n) = pc.notes.get_mut(idx) {
+                        let target = (target0 + f64::from(y0 - y) / f64::from(pc.px_per_note)).round().clamp(24.0, 108.0);
+                        if target != n.target {
+                            n.target = target;
+                            n.manual = true;
+                            pc.refresh_curve();
+                        }
+                    }
+                    self.damage_win(Win::Pitch);
+                }
                 Drag::MonParam(i) => {
                     self.set_mon_param(i, x);
                     return true;
@@ -6584,6 +6617,7 @@ impl App {
             Win::Strum => views::strum::bounds(&self.state),
             Win::Arp => views::arpeggiate::bounds(&self.state),
             Win::PianoDlg => views::piano_dlg::bounds(&self.state),
+            Win::Pitch => views::pitch_correct::bounds(&self.state),
             Win::ChannelRack => views::rack::bounds(&self.state),
             w => self.state.win_rect(w).outset(5.0),
         }
@@ -9000,6 +9034,7 @@ impl App {
             Action::Touch(a) => self.touch_act(a),
             Action::Strum(a) => self.strum_act(a),
             Action::Arp(a) => self.arp_act(a),
+            Action::Pitch(a) => self.pitch_act(a),
             Action::PianoDlg(a) => self.piano_dlg_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
             Action::Monitor => {
@@ -9430,6 +9465,7 @@ impl App {
                     Win::Strum => s.strum.pos,
                     Win::Arp => s.arp.pos,
                     Win::PianoDlg => s.piano_dlg.pos[s.piano_dlg.tool.index()],
+                    Win::Pitch => s.pitch_correct.pos,
                     Win::ChannelRack => s.rack_pos,
                     w => {
                         // Start from the rect as shown (kept on screen), then move it.
@@ -9495,6 +9531,10 @@ impl App {
                 crate::piano_dlg::cancel(s);
                 s.hide(Win::PianoDlg);
                 self.damage_win(Win::PianoRoll);
+            }
+            Action::CloseWin(Win::Pitch) => {
+                s.hide(Win::Pitch);
+                self.invalidate();
             }
             Action::CloseWin(w) => s.hide(w),
             Action::BrowserRow(_) | Action::BrowserTab(_) | Action::BrowserList | Action::BrowserCollapse | Action::BrowserReread | Action::BrowserMenu | Action::BrowserSearch | Action::BrowserSplitter => {}
@@ -13491,6 +13531,90 @@ mod tests {
         assert_eq!(p.notes.len(), 1, "one steady note: {:?}", p.notes);
         assert_eq!(p.notes[0].key, 69, "A4");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The pitch corrector (NewTone-style): the audio clip's menu carries a "Pitch corrector" entry, opening it
+    /// analyses the clip on a thread and fills the grid with one A4 note.
+    #[test]
+    fn pitch_corrector_menu_opens_the_dialog() {
+        use crate::playlist as pl;
+        let path = std::env::temp_dir().join(format!("os_pitch_menu_{}.wav", std::process::id()));
+        write_sine_wav(&path, 440.0, 1.0);
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        let clip = pl::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
+        let menu = pl::clip_menu(&app.state, clip, 0.0, 0.0);
+        assert!(menu.items.iter().any(|it| it.label == "Pitch corrector"), "the menu carries Pitch corrector");
+        let m = crate::pitch_correct::open_from_clip(&mut app, clip);
+        assert!(m.contains("Analysing"), "{m}");
+        assert!(app.state.shown(Win::Pitch), "the dialog opened");
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state.pitch_correct_job.is_none(), "the analysis finished");
+        let pc = &app.state.pitch_correct;
+        assert_eq!(pc.notes.len(), 1, "one steady note: {:?}", pc.notes);
+        assert_eq!(pc.notes[0].target.round() as i32, 69, "A4");
+        assert!(pc.message.as_deref().unwrap_or("").contains("1 notes found"), "{:?}", pc.message);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A pitch corrector dialog over a steady A4, for the drag and place tests.
+    fn pitch_dialog() -> App {
+        use os_dsp::psola::{Note, PitchTrack};
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        let pc = &mut app.state.pitch_correct;
+        pc.name = "Take 1.wav".into();
+        pc.ch = app.state.project.channels[0].index;
+        pc.track = Some(PitchTrack { sr: 44100, hop: 1024, f0: vec![440.0f32; 100], rms: vec![0.5f32; 100], env: vec![0.5f32; 100] });
+        pc.notes = vec![Note::new(0, 50, 69.0, 69.0), Note::new(50, 100, 72.0, 72.0)];
+        pc.fit_view();
+        pc.refresh_curve();
+        app
+    }
+
+    /// Dragging a note block in the pitch grid moves its target pitch by semitones, and the result line follows.
+    #[test]
+    fn dragging_a_note_block_retunes_it() {
+        use crate::pitch_correct::PCAct;
+        let mut app = pitch_dialog();
+        let ppn = app.state.pitch_correct.px_per_note;
+        // A drag two semitones up (the press y minus two note rows) retunes the first note to B4.
+        app.drag = Some(Drag::PitchNote { idx: 0, y0: 200.0, target0: 69.0 });
+        app.mouse_move(100.0, 200.0 - 2.0 * ppn);
+        assert_eq!(app.state.pitch_correct.notes[0].target, 71.0, "two semitones up");
+        assert!(app.state.pitch_correct.notes[0].manual, "the drag marks the note manual");
+        assert_eq!(app.state.pitch_correct.curve[25], 2.0, "the shift curve follows the drag");
+        // The second note is untouched.
+        assert_eq!(app.state.pitch_correct.notes[1].target, 72.0);
+        // Pressing a block selects it and starts the drag from the press.
+        app.mouse = (100.0, 300.0);
+        app.pitch_act(PCAct::Note(1));
+        assert_eq!(app.state.pitch_correct.selected, Some(1));
+        assert!(matches!(app.drag, Some(Drag::PitchNote { idx: 1, y0, target0 } ) if y0 == 300.0 && target0 == 72.0));
+    }
+
+    /// Flatten puts every note on the chosen note, transpose moves them all, and placing MIDI lands the corrected
+    /// notes as a pattern on the clip's channel.
+    #[test]
+    fn flatten_transpose_and_place_midi() {
+        use crate::pitch_correct::PCAct;
+        let mut app = pitch_dialog();
+        app.pitch_act(PCAct::Flatten);
+        assert_eq!(app.state.pitch_correct.notes.iter().map(|n| n.target).collect::<Vec<_>>(), vec![48.0, 48.0], "flattened to C3");
+        app.pitch_act(PCAct::Transpose(12));
+        assert_eq!(app.state.pitch_correct.notes.iter().map(|n| n.target).collect::<Vec<_>>(), vec![60.0, 60.0], "an octave up");
+        app.pitch_act(PCAct::PlaceMidi);
+        let n = app.state.pattern;
+        let p = app.state.project.pattern(n).expect("the new pattern");
+        assert_eq!(p.name.as_deref(), Some("Take 1 MIDI"));
+        assert_eq!(p.notes.len(), 2);
+        assert_eq!(p.notes.iter().map(|nt| nt.key).collect::<Vec<_>>(), vec![60, 60]);
     }
 
     /// Every knob and fader the main window draws (toolbar, mixer, its equaliser and sends, channel rack) goes back to
