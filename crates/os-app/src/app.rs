@@ -7338,6 +7338,13 @@ impl App {
                 let same = orig.iter().all(|(i, o)| pl::clips(&self.state).get(*i) == Some(o));
                 same.then(|| orig.first().map(|&(i, _)| pl::PlTap::Clip(i))).flatten()
             }
+            pl::PlDrag::ResizeL { orig, .. } | pl::PlDrag::ResizeR { orig, .. } => {
+                // A tap on a resize handle: the clip did not change, so it is a tap,
+                // not a resize — the bar opens for the pressed clip (first in `orig`),
+                // and `drag_end` leaves no undo step behind.
+                let same = orig.iter().all(|(i, o)| pl::clips(&self.state).get(*i) == Some(o));
+                same.then(|| orig.first().map(|&(i, _)| pl::PlTap::Clip(i))).flatten()
+            }
             // A tap on empty grid: the press painted nothing (that waits for a drag).
             pl::PlDrag::PaintPending { .. } => self.empty_tap(),
             pl::PlDrag::Marquee { x0, y0, .. } => {
@@ -19059,6 +19066,18 @@ mod tests {
         frame(app, c, None);
     }
 
+    /// A finger's drag as the touch layer feeds it: the press batch (with
+    /// `touch_press` on, as the shell sets it), one move, then the lift.
+    fn touch_drag(app: &mut App, c: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32) {
+        app.touch_press = true;
+        app.mouse_move(x0, y0);
+        app.mouse_down();
+        app.touch_press = false;
+        app.mouse_move(x1, y1);
+        app.mouse_up();
+        frame(app, c, None);
+    }
+
     /// Tap one of the action bar's buttons: the bar paints its hits in a frame, then a
     /// plain click on the button's centre.
     fn click_clip_bar(app: &mut App, c: &mut Canvas, act: crate::playlist::ClipBarAct) {
@@ -19469,6 +19488,122 @@ mod tests {
         assert_eq!(pl::clips(&app.state)[i].position, 5 * bar, "one bar later");
         assert!(app.state.playlist.clip_bar.is_none(), "a drag opens no bar");
         assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
+    }
+
+    /// Dragging a selected clip's right handle (a finger) extends it, its end
+    /// snapping to the grid — FL Studio Mobile's resize. The full flow: tap
+    /// the clip (the bar opens), pause, then grab the handle.
+    #[test]
+    fn touch_drag_right_handle_extends_clip_and_snaps() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let orig = pl::clips(&app.state)[0];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar opened");
+        // The user pauses before grabbing the handle: without this the second
+        // press would be a double-click into the piano roll.
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[0]);
+        let (hx, hy) = (body.right() - 8.0, body.cy());
+        touch_drag(&mut app, &mut c, hx, hy, hx + 2.0 * g.bar_w, hy);
+        let clip = pl::clips(&app.state)[0];
+        assert_eq!(clip.position, orig.position, "the start stays");
+        assert_eq!(clip.length, orig.length + 2 * bar, "two bars longer, snapped to the bar");
+        assert_eq!(clip.end(), orig.end() + 2 * bar, "the end moved with it");
+        assert!(app.state.playlist.clip_bar.is_none(), "the bar closes on the drag, as in FLM");
+        assert!(app.state.playlist.popup.is_none(), "a drag opens no menu");
+    }
+
+    /// Dragging a clip's left handle right trims its start: the start moves,
+    /// the end stays. (Dragging it left on an untrimmed clip does nothing —
+    /// there is no source before the clip's start to expose, `resize_left`
+    /// clamps there — so this test trims a two-bar clip instead.)
+    #[test]
+    fn touch_drag_left_handle_moves_start_keeps_end() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        pl::arr_mut(&mut app.state).clips[0].length = 2 * bar;
+        app.paint(&mut c, None);
+        let orig = pl::clips(&app.state)[0];
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&orig);
+        let (hx, hy) = (body.x + 8.0, body.cy());
+        touch_drag(&mut app, &mut c, hx, hy, hx + g.bar_w, hy);
+        let clip = pl::clips(&app.state)[0];
+        assert_eq!(clip.position, orig.position + bar, "one bar later");
+        assert_eq!(clip.length, orig.length - bar, "one bar shorter");
+        assert_eq!(clip.end(), orig.end(), "the end stays");
+    }
+
+    /// Dragging a clip by its middle still moves it (the edge zones are only
+    /// the edges): the length does not change.
+    #[test]
+    fn touch_drag_clip_middle_moves_clip_unchanged_length() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let orig = pl::clips(&app.state)[0];
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        touch_drag(&mut app, &mut c, on_clip.0, on_clip.1, on_clip.0 + g.bar_w, on_clip.1);
+        let clip = pl::clips(&app.state)[0];
+        assert_eq!(clip.position, orig.position + bar, "one bar later");
+        assert_eq!(clip.length, orig.length, "the length stays");
+    }
+
+    /// A tap on a resize handle, without a move, is a tap: the bar opens and
+    /// the clip does not resize.
+    #[test]
+    fn touch_tap_handle_opens_bar_without_resize() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        let orig = pl::clips(&app.state)[0];
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&orig);
+        touch_tap(&mut app, &mut c, body.right() - 8.0, body.cy());
+        assert!(app.state.playlist.clip_bar.is_some(), "a tap on the handle opens the bar");
+        assert_eq!(pl::clips(&app.state)[0], orig, "no resize from a tap");
+    }
+
+    /// A press 10 px inside a clip's right edge: a finger resizes (the touch
+    /// edge zone is 16 px), a mouse moves (the mouse zone is 6 px).
+    #[test]
+    fn touch_edge_zone_is_wider_than_the_mouses() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        // A finger 10 px from the edge: the clip gets longer, its start stays.
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[0]);
+        let (hx, hy) = (body.right() - 10.0, body.cy());
+        touch_drag(&mut app, &mut c, hx, hy, hx + g.bar_w, hy);
+        let clip = pl::clips(&app.state)[0];
+        assert_eq!(clip.length, 2 * bar, "a finger 10 px from the edge resizes");
+        assert_eq!(clip.position, bar, "the start stays");
+        // A mouse at the same spot, on a second clip never pressed before:
+        // it moves the clip, its length stays. (The clip is two bars long:
+        // the resized first clip lent its length to the next placed clip,
+        // `lock_len`.)
+        let i = pl::place(&mut app.state, 2, 4 * bar);
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[i]);
+        let (hx, hy) = (body.right() - 10.0, body.cy());
+        app.mouse_move(hx, hy);
+        app.mouse_down();
+        app.mouse_move(hx + g.bar_w, hy);
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        let clip = pl::clips(&app.state)[i];
+        assert_eq!(clip.position, 5 * bar, "a mouse 10 px from the edge moves the clip");
+        assert_eq!(clip.length, 2 * bar, "the length stays");
     }
 
     /// Copy from the bar, then tap empty grid: the New Clip / Paste menu opens, and

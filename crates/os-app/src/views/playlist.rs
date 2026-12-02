@@ -1033,7 +1033,16 @@ fn pattern_notes(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, n: u16, body: Body
         return;
     }
     let br = body.r;
-    let (w0, wl) = pl::window(s, c);
+    // The pattern time the clip plays (the engine's rule, `pattern_plays`): a
+    // windowed clip its window from its start for its length; an uncut clip
+    // the whole pattern, whatever length its record stores — so only a
+    // resized clip loops. (The window itself is (start, end); the old code
+    // read its second half as a length, which over-drew notes past the window
+    // of a left-trimmed clip.)
+    let (w0, w1) = match c.window {
+        Some(w) => (w.0.max(0.0), w.0.max(0.0) + f64::from(c.length)),
+        None => (0.0, f64::from(s.project.pattern_length(n))),
+    };
     // The pitches come cached (`PlaylistState::note_pitches`, issue #137): a zoom repaints every frame.
     let pitches = s.playlist.note_pitches(n, p);
     let pitch_count = pitches.len() as f32;
@@ -1045,19 +1054,13 @@ fn pattern_notes(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, n: u16, body: Body
     let Some(area) = ui.c.paint_bounds() else { return };
     let (x_min, x_max) = (area.x.max(br.x), area.right().min(br.right()));
     let ppt = f64::from(g.ppt);
+    // A clip extended past its pattern loops it (FLM: the pattern repeats):
+    // each note is drawn at every multiple of the pattern length inside the
+    // window.
+    let plen = f64::from(s.project.pattern_length(n));
     for note in &p.notes {
         let pos = f64::from(note.position);
         let len = f64::from(if note.length == 0 { step } else { note.length });
-        if pos + len <= w0 || pos >= w0 + wl {
-            continue;
-        }
-        let a = pos.max(w0) - w0;
-        let b = (pos + len).min(w0 + wl) - w0;
-        let x0 = pl::snap(body.x + a * ppt);
-        let x1 = pl::snap(body.x + b * ppt).max(x0 + 1.0);
-        if x1 < x_min || x0 > x_max {
-            continue;
-        }
         let k = if pitch_count <= 1.0 {
             0.5
         } else {
@@ -1065,7 +1068,26 @@ fn pattern_notes(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, n: u16, body: Body
         };
         let y = pl::snap(f64::from(br.y + pad + usable * (1.0 - k)));
         let y1 = pl::snap(f64::from(y) + f64::from(h));
-        ui.c.fill_rect(Rect::new(x0, y, (x1 - x0).max(2.0), y1 - y), col);
+        let mut pk = pos;
+        loop {
+            if pk + len > w0 && pk < w1 {
+                let a = pk.max(w0) - w0;
+                let b = (pk + len).min(w1) - w0;
+                let x0 = pl::snap(body.x + a * ppt);
+                let x1 = pl::snap(body.x + b * ppt).max(x0 + 1.0);
+                if x1 >= x_min && x0 <= x_max {
+                    ui.c.fill_rect(Rect::new(x0, y, (x1 - x0).max(2.0), y1 - y), col);
+                }
+            }
+            // A zero pattern length draws once.
+            if plen <= 0.0 {
+                break;
+            }
+            pk += plen;
+            if pk >= w1 {
+                break;
+            }
+        }
     }
 }
 
@@ -1079,6 +1101,17 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
     let Some(area) = ui.c.paint_bounds() else { return };
     let (w0, _) = pl::window(s, c);
     let ms_per_tick = pl::to_src(s, c.source, 1.0);
+    // A windowed clip extended past its sample loops it (FLM: the waveform
+    // repeats): one cycle is the sample from the window start to the sample's
+    // end, in the window's ms. An uncut clip plays once, whatever its length,
+    // so it wraps nothing.
+    let cycle_ms = if c.window.is_some() {
+        let len = pl::source_len(s, c.source);
+        if len > 0 { (pl::to_src(s, c.source, f64::from(len)) - w0).max(0.0) } else { 0.0 }
+    } else {
+        0.0
+    };
+    let wrap = |ms: f64| if cycle_ms > 0.0 && ms >= w0 + cycle_ms { w0 + (ms - w0) % cycle_ms } else { ms };
     let frames_per_ms = f64::from(w.rate) / 1000.0;
     let br = body.r;
     let mid = f64::from(br.y) + f64::from(br.h) / 2.0;
@@ -1117,8 +1150,8 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
     let total_peaks = w.peaks.len();
     // Peaks from `da` to `db` px into the body.
     let range = |da: f64, db: f64| -> Option<(f32, f32)> {
-        let ms_a = w0 + da / ppt * ms_per_tick;
-        let ms_b = w0 + db / ppt * ms_per_tick;
+        let ms_a = wrap(w0 + da / ppt * ms_per_tick);
+        let ms_b = wrap(w0 + db / ppt * ms_per_tick);
         let fa = (ms_a * frames_per_ms).max(0.0) as usize / w.per;
         let fb = ((ms_b * frames_per_ms).max(0.0) as usize / w.per).max(fa + 1);
         if reversed {
@@ -1489,19 +1522,49 @@ fn tool_face(ui: &mut Ui, b: Rect, on: bool, hov: bool) -> Color {
 /// buttons above the tapped clip — Copy, Delete, Snap, Edit, More... — so a clip's
 /// actions need no long-press. Only while the bar is open, no menu is up, and the
 /// playlist is in front.
+/// The resize handles on a selected clip: a tab at each end, finger-sized and
+/// clearly visible (FLM's pills), painted fully inside the clip so every
+/// pixel of them is inside the clip's edge grab zone.
+fn paint_resize_handles(ui: &mut Ui, r: Rect) {
+    // Too narrow or too flat a clip holds no handles.
+    if r.w < 40.0 || r.h < 14.0 {
+        return;
+    }
+    const W: f32 = 12.0;
+    let h = 30.0f32.min(r.h - 8.0);
+    let y = r.cy() - h / 2.0;
+    for x in [r.x + 1.0, r.right() - W - 1.0] {
+        let pill = Rect::new(x, y, W, h);
+        ui.c.fill_rrect(pill, 5.0, Color::rgb(0xffffff));
+        ui.c.stroke_rrect(pill, 5.0, 1.0, Color::rgb(0x2a3136).with_alpha(140));
+        // The grip: one dark vertical line down the pill's middle.
+        let gx = pill.cx();
+        ui.c.fill_rect(Rect::new(gx - 1.0, y + 4.0, 2.0, (h - 8.0).max(2.0)), Color::rgb(0x555555));
+    }
+}
+
 fn paint_clip_bar(ui: &mut Ui, s: &State) {
-    let Some(bar) = s.playlist.clip_bar else { return };
     if s.playlist.popup.is_some() || !s.in_front(Win::Playlist) {
         return;
     }
     let Some(grid) = grid_of(s) else { return };
-    // A stale bar (its clip moved or was deleted since it opened) paints nothing.
-    let Some(c) = pl::clips(s).get(bar.index).copied().filter(|c| *c == bar.clip) else { return };
     let t = ui.t;
     let g = PGeom::new(s, grid);
+    // A white outline and two resize handles mark the one selected clip (FLM
+    // selects it the same way). They follow the selection, not the bar: the
+    // bar closes on the press that starts a resize drag, and the handles stay
+    // visible while the drag runs, as in FLM.
+    if let [i] = s.playlist.sel.as_slice()
+        && let Some(c) = pl::clips(s).get(*i)
+    {
+        let r = g.clip_rect(c);
+        ui.c.stroke_rrect(r.outset(1.0), 2.0, 2.0, Color::rgb(0xffffff));
+        paint_resize_handles(ui, r);
+    }
+    let Some(bar) = s.playlist.clip_bar else { return };
+    // A stale bar (its clip moved or was deleted since it opened) paints nothing.
+    let Some(c) = pl::clips(s).get(bar.index).copied().filter(|c| *c == bar.clip) else { return };
     let r = g.clip_rect(&c);
-    // A white outline marks the bar's clip (FLM selects it the same way).
-    ui.c.stroke_rrect(r.outset(1.0), 2.0, 2.0, Color::rgb(0xffffff));
     // Five Ø44 px circles, 8 px apart: 252 px wide. Above the clip; below it when
     // there is no room above; clamped to the screen.
     const D: f32 = 44.0;

@@ -1417,7 +1417,7 @@ impl Engine {
             .map(|(tick, channel, param, value)| CtlEvent { tick, channel, param, value })
             .collect();
         controls.sort_by_key(|c| c.tick); // stable: equal ticks keep their order
-        let (mut sched, end_tick) = schedule(project, mode, &mut report);
+        let (mut sched, end_tick) = schedule(project, mode, &mut report, &channels);
         sched.sort_by_key(|s| s.tick);
         let mut triggers: Vec<Trigger> = sched
             .into_iter()
@@ -4208,11 +4208,26 @@ fn schedule_controls(project: &Project, mode: PlayMode) -> Vec<(u64, usize, u16,
                 place(&mut out, project.current_pattern.unwrap_or(1));
             }
             // Points inside a clip's window act, placed with the clip like notes.
+            // A clip extended past its pattern loops it: a point repeats at every
+            // multiple of the pattern length inside the window.
             for play in pattern_plays(project, clips) {
-                for p in points(play.pattern).iter().filter(|p| u64::from(p.position) >= play.from && u64::from(p.position) < play.from + play.len) {
-                    let tick = play.origin + i64::from(p.position);
-                    if tick >= 0 && (tick as u64) < play.starts_until {
-                        out.push((tick as u64, usize::from(p.channel()), p.param(), p.value));
+                let plen = pattern_length(project, play.pattern);
+                for p in points(play.pattern) {
+                    let mut pk = u64::from(p.position);
+                    loop {
+                        if pk >= play.from && pk < play.from + play.len {
+                            let tick = play.origin + pk as i64;
+                            if tick >= 0 && (tick as u64) < play.starts_until {
+                                out.push((tick as u64, usize::from(p.channel()), p.param(), p.value));
+                            }
+                        }
+                        if plen == 0 {
+                            break;
+                        }
+                        pk += plen;
+                        if pk >= play.from + play.len {
+                            break;
+                        }
                     }
                 }
             }
@@ -4258,7 +4273,7 @@ fn pattern_length(project: &Project, number: u16) -> u64 {
 
 /// Note triggers plus the song's end tick: in pattern mode the pattern's length, in song mode the largest end of a
 /// clip that is not muted (clips on a switched-off playlist track count; spec: audio/timing.md, audio/song-structure.md).
-fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Vec<Sched>, u64) {
+fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport, channels: &[ChannelState]) -> (Vec<Sched>, u64) {
     let pattern_notes = |n: u16| project.patterns.iter().find(|p| p.number == n).map(|p| p.notes.as_slice()).unwrap_or(&[]);
     let one_pattern = |n: u16| {
         // Muted notes are silent (spec: ui/piano-roll.md Â§9); notes past an explicit length are not played.
@@ -4280,21 +4295,38 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Ve
             let mut end: u64 = 0;
             let truncated = project.play_truncated;
             for play in pattern_plays(project, clips) {
+                // A clip extended past its pattern loops it: each note repeats at
+                // every multiple of the pattern length inside the window. The note
+                // itself is never shifted — the origin moves by the repetition's
+                // offset, so its swing (from its position in the pattern) stays.
+                // A note that began before the window only sounds from its last
+                // repetition reaching into it (earlier ones are covered by it).
+                let plen = pattern_length(project, play.pattern);
                 for note in pattern_notes(play.pattern).iter().filter(|x| !x.muted()) {
                     let p = u64::from(note.position);
                     let cap = truncated.then_some(play.end);
-                    if p >= play.from && p < play.from + play.len {
-                        // Starts inside the window: from its place in the clip, unless the pattern was taken over.
-                        if play.origin + (p as i64) < play.starts_until as i64 {
-                            push_note(&mut out, play.origin, note, project, true, cap);
+                    let mut pk = p;
+                    loop {
+                        if pk >= play.from && pk < play.from + play.len {
+                            // Starts inside the window: from its place in the clip, unless the pattern was taken over.
+                            if play.origin + (pk as i64) < play.starts_until as i64 {
+                                push_note(&mut out, play.origin + (pk - p) as i64, note, project, true, cap);
+                            }
+                        } else if truncated && pk < play.from && note.length > 0 && pk + u64::from(note.length) > play.from && (plen == 0 || pk + plen >= play.from) {
+                            // Began before the window and reaches into it: starts at the clip's position, for the part
+                            // inside the window.
+                            let inside = (pk + u64::from(note.length)).min(play.from + play.len) - play.from;
+                            let cut = os_model::Note { position: play.from as u32, length: inside as u32, ..*note };
+                            if play.origin + (play.from as i64) < play.starts_until as i64 {
+                                push_note(&mut out, play.origin, &cut, project, false, cap);
+                            }
                         }
-                    } else if truncated && p < play.from && note.length > 0 && p + u64::from(note.length) > play.from {
-                        // Began before the window and reaches into it: starts at the clip's position, for the part
-                        // inside the window.
-                        let inside = (p + u64::from(note.length)).min(play.from + play.len) - play.from;
-                        let cut = os_model::Note { position: play.from as u32, length: inside as u32, ..*note };
-                        if play.origin + (play.from as i64) < play.starts_until as i64 {
-                            push_note(&mut out, play.origin, &cut, project, false, cap);
+                        if plen == 0 {
+                            break;
+                        }
+                        pk += plen;
+                        if pk >= play.from + play.len {
+                            break;
                         }
                     }
                 }
@@ -4318,7 +4350,49 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Ve
                         // An audio clip plays its channel's sample from the window start (milliseconds), cut at the clip end.
                         Some(ChannelKind::AudioClip | ChannelKind::Sampler) => {
                             let from_s = c.window.map_or(0.0, |w| w.0.max(0.0) / 1000.0);
-                            out.push(Sched { tick: start, channel: usize::from(ch), key: 60, fine: 120, velocity: 100, pan: 64, mod_x: 128, mod_y: 128, cut: Some(start + len), len, from_s, clip: ClipFx::of(c, fx), slide: false, porta: false });
+                            let base = Sched { tick: start, channel: usize::from(ch), key: 60, fine: 120, velocity: 100, pan: 64, mod_x: 128, mod_y: 128, cut: Some(start + len), len, from_s, clip: ClipFx::of(c, fx), slide: false, porta: false };
+                            // A windowed clip extended past its sample loops it: one voice per
+                            // pass over the sample from the window start, each cut at its own
+                            // end. An uncut clip plays once, whatever its length, and a channel
+                            // whose hosted sampler loops the sample (its voices never run out)
+                            // or with no sample to measure keeps one voice. The cycle is the
+                            // sample's remainder from the window start, in ticks.
+                            let cycle = channels.get(usize::from(ch)).and_then(|st| {
+                                let (frames, rate) = st.played()?;
+                                if !st.rules.ring.is_finite() {
+                                    return None;
+                                }
+                                let from_frames = from_s * f64::from(rate) * st.from_scale;
+                                let played = frames as f64 * if st.realtime.is_some() { st.from_scale } else { 1.0 };
+                                let remaining = played - from_frames;
+                                if remaining <= 0.0 {
+                                    return None;
+                                }
+                                let ppq = f64::from(project.ppq.max(1));
+                                let tick_tempo = project.tick_tempo(project.tempo.unwrap_or(140.0));
+                                let ticks = (remaining / st.src_ratio.max(1e-9) / f64::from(rate) * ppq * tick_tempo / 60.0).round() as u64;
+                                (ticks > 0 && ticks < len).then_some(ticks)
+                            });
+                            match (c.window.is_some(), cycle) {
+                                (true, Some(cycle)) => {
+                                    let mut t = start;
+                                    let mut first = true;
+                                    while t < start + len {
+                                        let rep_len = cycle.min(start + len - t);
+                                        let last = t + rep_len >= start + len;
+                                        // The outer fades stay on the outer edges; a middle pass plays plain.
+                                        let clip = base.clip.map(|fx| ClipFx {
+                                            fade_in: if first { fx.fade_in } else { (0.0, 0.0) },
+                                            fade_out: if last { fx.fade_out } else { (0.0, 0.0) },
+                                            gain: fx.gain,
+                                        });
+                                        out.push(Sched { tick: t, cut: Some(t + rep_len), len: rep_len, clip, ..base });
+                                        t += rep_len;
+                                        first = false;
+                                    }
+                                }
+                                _ => out.push(base),
+                            }
                         }
                         Some(ChannelKind::Automation) => {}
                         _ => report.automation_clips_ignored += 1,
@@ -4952,7 +5026,7 @@ mod tests {
     fn repeat_retriggers_inside_the_note() {
         let mut report = EngineReport::default();
         let mut ticks = |p: &Project| -> Vec<(u64, u64)> {
-            let (t, _) = schedule(p, PlayMode::Pattern(1), &mut report);
+            let (t, _) = schedule(p, PlayMode::Pattern(1), &mut report, &[]);
             t.iter().map(|s| (s.tick, s.len)).collect()
         };
         // 1/8 (48 ticks) over 384 ticks: eight triggers, the last one 48 ticks long.
@@ -5126,6 +5200,39 @@ mod tests {
         // An uncut clip plays the whole pattern, whatever length its record stores (spec: audio/song-structure.md).
         let plain = Clip::new(0, 100, 1, ClipSource::Pattern(1));
         assert_eq!(song_triggers(&song(notes, vec![plain])), vec![0, 96, 192]);
+    }
+
+    // A windowed pattern clip extended past its pattern loops it (v0.13.18): each note is
+    // scheduled once per pass over the pattern inside the window.
+    #[test]
+    fn windowed_pattern_clip_longer_than_the_pattern_loops_it() {
+        use os_model::{Clip, ClipSource};
+        let notes = vec![Note::step(0, 0), Note::step(0, 96), Note::step(0, 192)];
+        // The pattern is one bar (384 ticks); the clip is two bars, windowed.
+        let mut c = Clip::new(0, 768, 0, ClipSource::Pattern(1));
+        c.window = Some((0.0, 768.0));
+        assert_eq!(song_triggers(&song(notes, vec![c])), vec![0, 96, 192, 384, 480, 576]);
+    }
+
+    // A windowed audio clip extended past its sample loops it (v0.13.18): the sample
+    // sounds again in the second and third pass, not just the first.
+    #[test]
+    fn windowed_audio_clip_longer_than_the_sample_loops_it() {
+        use os_model::{Clip, ClipSource};
+        // One second of a constant 0.5 at 48 kHz: 224 ticks at 140 BPM, 96 PPQ.
+        let wav = std::env::temp_dir().join(format!("os-engine-clip-loop-{}.wav", std::process::id()));
+        crate::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48000, &vec![0.5; 96000]).unwrap();
+        let mut c = Clip::new(0, 672, 0, ClipSource::Channel(0));
+        c.window = Some((0.0, 3000.0));
+        let mut p = song(vec![], vec![c]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        // 214.29 frames per tick: the middle of each pass.
+        let out = Engine::new(&p, &mut SampleLibrary::new(None), 48000, PlayMode::Song).render_all(700);
+        let at = |tick: u64| out[(tick * 48000 * 60 / (140 * 96) * 2) as usize];
+        assert!((at(112) - 0.5).abs() < 1e-4, "first pass sounds: {}", at(112));
+        assert!((at(336) - 0.5).abs() < 1e-4, "second pass repeats the sample: {}", at(336));
+        assert!((at(560) - 0.5).abs() < 1e-4, "third pass repeats the sample: {}", at(560));
     }
 
     fn song_notes(p: &Project) -> Vec<(u64, Option<u64>)> {

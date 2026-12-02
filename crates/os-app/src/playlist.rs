@@ -36,6 +36,10 @@ pub const TITLE_H: f32 = 12.0;
 pub const MARKER_H: f32 = 17.0;
 /// Edge grab zone for resizing (OS choice, §3).
 pub const EDGE: f32 = 6.0;
+/// The same zone for a finger: a 6 px edge is un-grabbable on a phone, so a
+/// touch press gets 16 px in from each end of the clip (the bar's resize
+/// handles are painted there). The mouse keeps `EDGE`.
+pub const TOUCH_EDGE: f32 = 16.0;
 /// Number of tracks (flp playlist.md).
 pub const TRACKS: u16 = 500;
 
@@ -3368,8 +3372,8 @@ pub fn handle_hint(c: &Clip, h: Handle) -> String {
 }
 
 /// Edge of a clip under x: -1 left, 1 right, 0 body.
-fn edge(r: Rect, x: f32) -> i32 {
-    let z = EDGE.min(r.w / 4.0);
+fn edge(r: Rect, x: f32, zone: f32) -> i32 {
+    let z = zone.min(r.w / 4.0);
     if x <= r.x + z {
         -1
     } else if x >= r.right() - z {
@@ -3390,6 +3394,10 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     let hit = clip_at(s, &g, x, y);
     let tool = s.playlist.tool;
     let alt = app.alt;
+    // A finger grabs a clip's edge from further in than a mouse does (the
+    // resize handles are painted there): the edge zone is the touch one for a
+    // touch press, the mouse one otherwise.
+    let ezone = if app.touch_press { TOUCH_EDGE } else { EDGE };
 
     // Audio clip handles: fades, fade tensions, gain (§9a).
     if let (Some(ci), false) = (hit, right) {
@@ -3510,7 +3518,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                     return;
                 }
             }
-            if edge(g.clip_rect(&c), x) == 0 && curve_dist(s, &g, ci, x, y).is_some_and(|d| d <= 6.0) {
+            if edge(g.clip_rect(&c), x, ezone) == 0 && curve_dist(s, &g, ci, x, y).is_some_and(|d| d <= 6.0) {
                 // Left-click on the curve adds a point (owner); FL's right-click adds one too.
                 snapshot(s);
                 let beat = beat_at(s, &g, &c, x);
@@ -3681,7 +3689,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 group.retain(|&j| j != i);
                 group.insert(0, i);
                 let r = g.clip_rect(&c);
-                let e = edge(r, x);
+                let e = edge(r, x, ezone);
                 if app.shift && e == 0 {
                     // Shift+drag copies: the copies move, the originals stay.
                     let arr = arr_mut(s);
