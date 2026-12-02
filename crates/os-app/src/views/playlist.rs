@@ -1543,6 +1543,24 @@ fn paint_resize_handles(ui: &mut Ui, r: Rect) {
     }
 }
 
+/// The stretch handle on a selected audio clip (v0.13.22): FLM's ↔ button, a
+/// light pill straddling the clip's bottom-right corner, drawn after (on top
+/// of) the loop pills. A different shape, place and glyph from the loop
+/// handles, so the two cannot be mistaken for each other.
+fn paint_stretch_handle(ui: &mut Ui, r: Rect) {
+    let Some(hr) = pl::stretch_handle_rect(&r) else { return };
+    ui.c.fill_rrect(hr, 6.0, Color::rgb(0xf2f4f6));
+    ui.c.stroke_rrect(hr, 6.0, 1.0, Color::rgb(0x2a3136).with_alpha(140));
+    // The ↔: a horizontal bar with an arrowhead at each end.
+    let cy = hr.cy();
+    let x0 = hr.x + 6.0;
+    let x1 = hr.right() - 6.0;
+    let ink = Color::rgb(0x2a3136);
+    ui.c.fill_rect(Rect::new(x0 + 4.0, cy - 1.0, (x1 - x0 - 8.0).max(2.0), 2.0), ink);
+    ui.c.fill_polygon(&[(x0 + 4.0, cy - 4.0), (x0 + 4.0, cy + 4.0), (x0, cy)], ink);
+    ui.c.fill_polygon(&[(x1 - 4.0, cy - 4.0), (x1 - 4.0, cy + 4.0), (x1, cy)], ink);
+}
+
 fn paint_clip_bar(ui: &mut Ui, s: &State) {
     // The Pitch dialog floats over the playlist, and this overlay paints after every window,
     // so the clip bar would draw on top of the dialog (v0.13.21: the white selection outline
@@ -1566,13 +1584,21 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
         let r = g.clip_rect(c);
         ui.c.stroke_rrect(r.outset(1.0), 2.0, 2.0, Color::rgb(0xffffff));
         paint_resize_handles(ui, r);
+        // The stretch handle: audio clips only — a pattern clip stretches
+        // nothing, so it keeps just the loop handles.
+        if pl::source_kind(s, c.source) == pl::PickKind::Audio {
+            paint_stretch_handle(ui, r);
+        }
     }
     let Some(bar) = s.playlist.clip_bar else { return };
     // A stale bar (its clip moved or was deleted since it opened) paints nothing.
     let Some(c) = pl::clips(s).get(bar.index).copied().filter(|c| *c == bar.clip) else { return };
     let r = g.clip_rect(&c);
     // Five Ø44 px circles, 8 px apart: 252 px wide. Above the clip; below it when
-    // there is no room above; clamped to the screen.
+    // there is no room above; clamped to the screen. Below the clip, an audio
+    // clip's stretch handle (v0.13.22) sticks 20 px under its bottom edge, so
+    // the bar must clear the pill there — otherwise the pill's press lands on
+    // a bar button and never reaches the grid.
     const D: f32 = 44.0;
     const GAP: f32 = 8.0;
     let n = pl::ClipBarAct::ALL.len() as f32;
@@ -1581,7 +1607,8 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
     let x0 = (r.cx() - w / 2.0).clamp(4.0, (sw - w - 4.0).max(4.0));
     let mut y = r.y - D - 6.0;
     if y < grid.y + 4.0 {
-        y = r.bottom() + 6.0;
+        let pill = pl::source_kind(s, c.source) == pl::PickKind::Audio;
+        y = r.bottom() + if pill { 26.0 } else { 6.0 };
     }
     y = y.min((sh - D - 4.0).max(4.0));
     let font = Font::new(12);

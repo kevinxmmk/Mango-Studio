@@ -7483,7 +7483,7 @@ impl App {
                 let same = orig.iter().all(|(i, o)| pl::clips(&self.state).get(*i) == Some(o));
                 same.then(|| orig.first().map(|&(i, _)| pl::PlTap::Clip(i))).flatten()
             }
-            pl::PlDrag::ResizeL { orig, .. } | pl::PlDrag::ResizeR { orig, .. } => {
+            pl::PlDrag::ResizeL { orig, .. } | pl::PlDrag::ResizeR { orig, .. } | pl::PlDrag::StretchR { orig, .. } => {
                 // A tap on a resize handle: the clip did not change, so it is a tap,
                 // not a resize — the bar opens for the pressed clip (first in `orig`),
                 // and `drag_end` leaves no undo step behind.
@@ -20125,6 +20125,172 @@ mod tests {
         touch_tap(&mut app, &mut c, body.right() - 8.0, body.cy());
         assert!(app.state.playlist.clip_bar.is_some(), "a tap on the handle opens the bar");
         assert_eq!(pl::clips(&app.state)[0], orig, "no resize from a tap");
+    }
+
+    /// The stretch handle's test bed (v0.13.22): one audio clip (4 s of 0.5
+    /// stereo at 48 kHz) on track 1 at tick 0, its waveform loaded, and the
+    /// clip's body centre. 4 s is ~2.17 bars at the 130 BPM default, so the
+    /// clip can be stretched two bars longer and one bar shorter.
+    fn stretch_hold_app(c: &mut Canvas, tag: &str) -> (App, (f32, f32), std::path::PathBuf) {
+        use crate::playlist as pl;
+        let mut app = App::new(None);
+        app.state.z = vec![Win::Playlist];
+        app.paint(c, None);
+        pl::arr_mut(&mut app.state).clips.clear();
+        let wav = std::env::temp_dir().join(format!("os-app-stretch-handle-{tag}-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48000, &[0.5; 384000]).unwrap();
+        let ci = pl::add_audio_clip(&mut app.state, &wav.to_string_lossy(), 0, 0).expect("audio clip added");
+        frame(&mut app, c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[ci]);
+        (app, (body.cx(), body.cy()), wav)
+    }
+
+    /// Dragging the stretch handle right extends an audio clip and slows it
+    /// down: the channel's stretch time is set, the method is resample, and
+    /// the playback rate drops below 1. Undo restores both the clip and the
+    /// channel.
+    #[test]
+    fn touch_drag_stretch_handle_extends_clip_and_slows_it() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "extend");
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::clips(&app.state).len() - 1;
+        let orig = pl::clips(&app.state)[ci];
+        let row = app.state.project.channels.len() - 1;
+        assert!((pl::audio_speed(&app.state, orig.source) - 1.0).abs() < 1e-6, "unstretched plays at 1x");
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar opened");
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + 2.0 * g.bar_w, hr.cy());
+        let clip = pl::clips(&app.state)[ci];
+        assert!((i64::from(clip.length) - i64::from(orig.length) - 2 * i64::from(bar)).abs() <= 2, "two bars longer, snapped: {} -> {}", orig.length, clip.length);
+        assert_eq!(clip.position, orig.position, "the start stays");
+        assert_eq!(clip.window, orig.window, "the same part of the sample");
+        let sound = app.state.project.channels[row].sound;
+        assert!(sound.stretch_time().is_some(), "a stretch time is set");
+        assert_eq!(sound.stretch_mode(), os_model::stretch_mode::RESAMPLE, "resample, so the pitch follows the rate");
+        let speed = pl::audio_speed(&app.state, clip.source);
+        assert!(speed < 1.0 && speed > 0.4, "slower than 1x, got {speed}");
+        app.key(&winit::keyboard::Key::Character("z".into()), true, false);
+        assert_eq!(pl::clips(&app.state)[ci].length, orig.length, "undo restores the length");
+        assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "undo restores the channel");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Dragging the stretch handle left shortens an audio clip and speeds it
+    /// up: the rate rises above 1.
+    #[test]
+    fn touch_drag_stretch_handle_shortens_clip_and_speeds_it() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "shorten");
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::clips(&app.state).len() - 1;
+        let orig = pl::clips(&app.state)[ci];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() - g.bar_w, hr.cy());
+        let clip = pl::clips(&app.state)[ci];
+        assert!((i64::from(orig.length) - i64::from(clip.length) - i64::from(bar)).abs() <= 2, "one bar shorter: {} -> {}", orig.length, clip.length);
+        let speed = pl::audio_speed(&app.state, clip.source);
+        assert!(speed > 1.0, "faster than 1x, got {speed}");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The stretch handle forces the resample method even when the channel
+    /// stored a realtime one (an .flp can carry one): the pitch then follows
+    /// the rate, and undo brings the realtime method back.
+    #[test]
+    fn stretch_handle_forces_resample_method() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "method");
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::clips(&app.state).len() - 1;
+        let row = app.state.project.channels.len() - 1;
+        app.state.project.channels[row].sound.stretch[3] = os_model::stretch_mode::STRETCH as u32;
+        let orig = pl::clips(&app.state)[ci];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + g.bar_w, hr.cy());
+        assert_eq!(app.state.project.channels[row].sound.stretch_mode(), os_model::stretch_mode::RESAMPLE, "resample after the drag");
+        app.key(&winit::keyboard::Key::Character("z".into()), true, false);
+        assert_eq!(app.state.project.channels[row].sound.stretch, [0, 0, 0, os_model::stretch_mode::STRETCH as u32], "undo restores the realtime method");
+        assert_eq!(pl::clips(&app.state)[ci].length, orig.length, "undo restores the length");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The stretch handle does not exist for pattern clips: pressing the
+    /// corner where it would sit starts a normal loop resize instead of a
+    /// stretch (the clip extends and no stretch time is set anywhere).
+    #[test]
+    fn stretch_handle_absent_for_pattern_clips() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let orig = pl::clips(&app.state)[0];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let r = g.clip_rect(&pl::clips(&app.state)[0]);
+        // The corner zone, inside the clip: the stretch pill's top strip.
+        touch_drag(&mut app, &mut c, r.right() - 8.0, r.bottom() - 2.0, r.right() - 8.0 + g.bar_w, r.bottom() - 2.0);
+        let clip = pl::clips(&app.state)[0];
+        assert_eq!(clip.length, orig.length + bar, "a loop resize, not a stretch");
+        assert_eq!(clip.position, orig.position, "the start stays");
+    }
+
+    /// The loop handle still loops after the stretch handle arrives: on a
+    /// fresh audio clip, a right loop-handle drag extends the clip with no
+    /// stretch time set.
+    #[test]
+    fn loop_handle_still_loops_on_audio_clips() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "loop");
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::clips(&app.state).len() - 1;
+        let orig = pl::clips(&app.state)[ci];
+        let row = app.state.project.channels.len() - 1;
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[ci]);
+        touch_drag(&mut app, &mut c, body.right() - 8.0, body.cy(), body.right() - 8.0 + g.bar_w, body.cy());
+        let clip = pl::clips(&app.state)[ci];
+        assert!((i64::from(clip.length) - i64::from(orig.length) - i64::from(bar)).abs() <= 2, "one bar longer: {} -> {}", orig.length, clip.length);
+        assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "no stretch time from a loop drag");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The stretch handle's end snaps to the grid like the loop handle: with
+    /// a bar snap, a 1.5-bar drag lands exactly two bars longer.
+    #[test]
+    fn stretch_handle_snaps_to_grid() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "snap");
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(pl::Snap::Bar);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::clips(&app.state).len() - 1;
+        let orig = pl::clips(&app.state)[ci];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + 1.5 * g.bar_w, hr.cy());
+        let clip = pl::clips(&app.state)[ci];
+        assert!((i64::from(clip.length) - i64::from(orig.length) - 2 * i64::from(bar)).abs() <= 2, "snapped to two bars: {} -> {}", orig.length, clip.length);
+        let _ = std::fs::remove_file(&wav);
     }
 
     /// A press 10 px inside a clip's right edge: a finger resizes (the touch

@@ -3198,6 +3198,11 @@ pub enum PlDrag {
     PaintPending { track: u16, start: u32, x0: f32, y0: f32, paint: bool },
     ResizeL { x0: f32, orig: Vec<(usize, Clip)> },
     ResizeR { x0: f32, orig: Vec<(usize, Clip)> },
+    /// The stretch handle's drag (v0.13.22): the ↔ button at the bottom-right
+    /// corner of the one selected audio clip. Unlike ResizeR it always
+    /// stretches (resampling): the clip's length and its sample's rate change
+    /// together, never a loop.
+    StretchR { x0: f32, orig: Vec<(usize, Clip)> },
     Slip { x0: f32, i: usize, orig: Clip },
     Erase,
     Mute { on: bool },
@@ -3383,6 +3388,49 @@ fn edge(r: Rect, x: f32, zone: f32) -> i32 {
     }
 }
 
+/// The stretch handle's rect for a selected clip (v0.13.22): a finger-sized
+/// pill straddling the clip's bottom-right corner — FLM's ↔ button, centred
+/// on the right edge and just below the bottom edge, so it never collides
+/// with the vertically-centred loop pill. `None` when the clip is too small
+/// to hold it. Only audio clips get one (the paint and the press check that).
+pub fn stretch_handle_rect(r: &Rect) -> Option<Rect> {
+    if r.w < 60.0 || r.h < 24.0 {
+        return None;
+    }
+    Some(Rect::new(r.right() - 16.0, r.bottom() - 4.0, 32.0, 24.0))
+}
+
+/// The stretch handle's clip: the one selected audio clip, when the press
+/// lands on its ↔ button. The pill straddles the clip's bottom-right corner,
+/// so the press may fall outside the clip's own rect (and `clip_at` misses
+/// it); the caller tries this when `clip_at` finds nothing.
+fn stretch_handle_hit(s: &State, g: &PGeom, x: f32, y: f32) -> Option<usize> {
+    let [i] = s.playlist.sel.as_slice() else { return None };
+    let c = clips(s).get(*i)?;
+    if source_kind(s, c.source) != PickKind::Audio {
+        return None;
+    }
+    let r = g.clip_rect(c);
+    stretch_handle_rect(&r).filter(|hr| hr.contains(x, y)).map(|_| *i)
+}
+
+/// The stretch bases of `orig`'s audio clips: per channel, the whole sample's
+/// length in beats as the clip shows it (unknown until its waveform is in).
+/// What a stretch-mode resize and the stretch handle both start from (§9b).
+fn stretch_bases(s: &State, orig: &[(usize, Clip)]) -> Vec<(u16, f64)> {
+    orig.iter()
+        .filter_map(|(_, c)| match c.source {
+            ClipSource::Channel(ch) if source_kind(s, c.source) == PickKind::Audio => {
+                let x = channel_of(s, ch)?;
+                let secs = sample_secs(s, x);
+                let k = to_src(s, c.source, 1.0);
+                (secs > 0.0 && k > 0.0).then(|| (ch, secs * 1000.0 / k / f64::from(ppq(s))))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Mouse press on the grid. `right` = the right button.
 pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     let (x, y) = app.mouse;
@@ -3391,7 +3439,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     let g = PGeom::new(s, grid);
     let track = g.track_at(y);
     let tick = g.tick_at(x).max(0.0);
-    let hit = clip_at(s, &g, x, y);
+    let hit = clip_at(s, &g, x, y).or_else(|| stretch_handle_hit(s, &g, x, y));
     let tool = s.playlist.tool;
     let alt = app.alt;
     // A finger grabs a clip's edge from further in than a mouse does (the
@@ -3690,6 +3738,29 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 group.insert(0, i);
                 let r = g.clip_rect(&c);
                 let e = edge(r, x, ezone);
+                // The stretch handle (v0.13.22): a press on the ↔ button at the
+                // bottom-right corner of the one selected audio clip starts a
+                // stretch drag, not a loop resize. Only the clicked clip goes
+                // along (the handle only paints for a single selection).
+                if s.playlist.sel.as_slice() == [i]
+                    && source_kind(s, c.source) == PickKind::Audio
+                    && stretch_handle_rect(&r).is_some_and(|hr| hr.contains(x, y))
+                {
+                    let orig = vec![(i, c)];
+                    s.playlist.stretch_base = stretch_bases(s, &orig);
+                    // The stretch handle is resampling: the pitch follows the
+                    // rate, like FLM. Set the method before the drag so
+                    // `stretch_clip` keeps it; the press's snapshot (above)
+                    // restores the channel on undo.
+                    if let ClipSource::Channel(ch) = c.source
+                        && let Some(chan) = s.project.channels.iter_mut().find(|x| x.index == ch)
+                    {
+                        chan.sound.stretch[3] = os_model::stretch_mode::RESAMPLE as u32;
+                    }
+                    app.drag = Some(Drag::Pl(PlDrag::StretchR { x0: x, orig }));
+                    app.invalidate();
+                    return;
+                }
                 if app.shift && e == 0 {
                     // Shift+drag copies: the copies move, the originals stay.
                     let arr = arr_mut(s);
@@ -3705,20 +3776,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 }
                 let orig: Vec<(usize, Clip)> = group.iter().filter_map(|&j| clips(s).get(j).map(|c| (j, *c))).collect();
                 s.playlist.stretch_base = if s.playlist.stretch && e != 0 {
-                    orig.iter()
-                        .filter_map(|(_, c)| match c.source {
-                            ClipSource::Channel(ch) if source_kind(s, c.source) == PickKind::Audio => {
-                                // The whole sample's length in beats as the clip shows it (unknown until its waveform is
-                                // in): its stretched length, and the channel's pitch where that applies (OS: the clip then
-                                // stays under the mouse).
-                                let x = channel_of(s, ch)?;
-                                let secs = sample_secs(s, x);
-                                let k = to_src(s, c.source, 1.0);
-                                (secs > 0.0 && k > 0.0).then(|| (ch, secs * 1000.0 / k / f64::from(ppq(s))))
-                            }
-                            _ => None,
-                        })
-                        .collect()
+                    stretch_bases(s, &orig)
                 } else {
                     Vec::new()
                 };
@@ -3778,6 +3836,7 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
         PlDrag::Move { .. }
             | PlDrag::ResizeL { .. }
             | PlDrag::ResizeR { .. }
+            | PlDrag::StretchR { .. }
             | PlDrag::Slip { .. }
             | PlDrag::Marquee { .. }
             | PlDrag::ZoomBox { .. }
@@ -3789,11 +3848,11 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
     // Moving, resizing or slipping clips changes only those clips and the overview's miniature; an audio clip's fade,
     // tension or gain handle only that clip (and the hint bar). A stretch-mode resize changes every clip of the
     // stretched channels: the whole window.
-    let stretching = !app.state.playlist.stretch_base.is_empty() && matches!(d, PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. });
+    let stretching = !app.state.playlist.stretch_base.is_empty() && matches!(d, PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. } | PlDrag::StretchR { .. });
     let handle = matches!(d, PlDrag::Fade { .. } | PlDrag::FadeTension { .. } | PlDrag::Gain { .. } | PlDrag::Crossfade { .. });
     let moved: Option<Vec<usize>> = match &d {
         _ if stretching => None,
-        PlDrag::Move { orig, .. } | PlDrag::ResizeL { orig, .. } | PlDrag::ResizeR { orig, .. } => Some(orig.iter().map(|&(i, _)| i).collect()),
+        PlDrag::Move { orig, .. } | PlDrag::ResizeL { orig, .. } | PlDrag::ResizeR { orig, .. } | PlDrag::StretchR { orig, .. } => Some(orig.iter().map(|&(i, _)| i).collect()),
         PlDrag::Slip { i, .. } => Some(vec![*i]),
         PlDrag::Fade { clip, .. } | PlDrag::FadeTension { clip, .. } | PlDrag::Gain { clip, .. } => Some(vec![*clip]),
         PlDrag::Crossfade { a, b, .. } => Some(vec![*a, *b]),
@@ -3868,6 +3927,18 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
                 if !stretch_clip(s, i, &o, o.position, len) {
                     resize_right(s, i, &o, len);
                 }
+            }
+        }
+        PlDrag::StretchR { x0, orig } => {
+            // The stretch handle (v0.13.22): the end snaps like the loop resize,
+            // but the clip always stretches (resampling) and never loops. A clip
+            // whose sample is not loaded yet has no stretch base: there is
+            // nothing to stretch, so the drag leaves it alone.
+            let dt = snap_delta(s, &g, (x - x0) / g.ppt, alt);
+            let min = if alt { 1 } else { grid_snap(s).ticks(g.ppq, g.bar_w) } as i64;
+            for &(i, o) in &orig {
+                let len = (i64::from(o.length) + dt).max(min) as u32;
+                stretch_clip(s, i, &o, o.position, len);
             }
         }
         PlDrag::ResizeL { x0, orig } => {
@@ -4060,7 +4131,7 @@ pub fn drag_end(app: &mut App, d: PlDrag, grid: Rect) {
     let g = PGeom::new(s, grid);
     let overlay = s.playlist.overlay.take();
     // A resized clip's new length is used for the next clips of its source.
-    if let PlDrag::ResizeL { orig, .. } | PlDrag::ResizeR { orig, .. } = &d
+    if let PlDrag::ResizeL { orig, .. } | PlDrag::ResizeR { orig, .. } | PlDrag::StretchR { orig, .. } = &d
         && let Some(c) = orig.first().and_then(|&(i, _)| clips(s).get(i))
     {
         s.playlist.lock_len = Some((c.source, c.length));
@@ -4100,7 +4171,7 @@ pub fn drag_end(app: &mut App, d: PlDrag, grid: Rect) {
                 }
             }
         }
-        PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. } if !s.playlist.stretch_base.is_empty() => {
+        PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. } | PlDrag::StretchR { .. } if !s.playlist.stretch_base.is_empty() => {
             // Stretched channels: their Lemon Sampler takes the new stretch settings (§9b).
             for (ch, _) in std::mem::take(&mut s.playlist.stretch_base) {
                 let Some(row) = s.project.channels.iter().position(|c| c.index == ch) else { continue };
@@ -4121,7 +4192,7 @@ pub fn drag_end(app: &mut App, d: PlDrag, grid: Rect) {
                 app.play_song_from(p);
             }
         }
-        PlDrag::Move { orig, fresh: false, .. } | PlDrag::ResizeL { orig, .. } | PlDrag::ResizeR { orig, .. } => {
+        PlDrag::Move { orig, fresh: false, .. } | PlDrag::ResizeL { orig, .. } | PlDrag::ResizeR { orig, .. } | PlDrag::StretchR { orig, .. } => {
             // A click that changed nothing leaves no undo step.
             let same = orig.iter().all(|(i, o)| clips(s).get(*i) == Some(o));
             if same && !app.shift {
