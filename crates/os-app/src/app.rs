@@ -49,6 +49,8 @@ pub enum Win {
     PianoDlg,
     /// The pitch corrector's editor dialog (NewTone-style pitch grid).
     Pitch,
+    /// The BPM popup (a tap on the tempo box, v0.13.20).
+    Tempo,
     /// A docked hosted-plugin window (a native child window; rack row), stacked with the drawn windows.
     Hosted(usize),
 }
@@ -216,6 +218,8 @@ pub enum Action {
     /// The Arpeggiate dialog's buttons, switches and menus (spec: ui/piano-arpeggiate.md).
     Arp(crate::arpeggiate::Act),
     Pitch(crate::pitch_correct::PCAct),
+    /// The BPM popup's controls (a tap on the tempo box, v0.13.20).
+    TempoPop(crate::tempo_pop::TempoPopAct),
     /// The Flam, Flip and Scale levels dialogs' switches and buttons (spec: as `Win::PianoDlg`).
     PianoDlg(crate::piano_dlg::Act),
     /// Monitor debug panel: a slider (index into `monitor::PARAMS`), Reset, Save, Close.
@@ -938,7 +942,11 @@ pub enum Drag {
     /// A plain press on a mixer strip, held: the strip under the cursor is selected as it slides across, to preview
     /// tracks one after another.
     MixSelect,
-    Tempo { y0: f32, t0: f64, step: f64 },
+    /// The toolbar's tempo box, dragged: the whole number, or the decimal place the drag starts on — vertical
+    /// or horizontal (right adds, left takes away); a tap opens the BPM popup instead.
+    Tempo { x0: f32, y0: f32, t0: f64, step: f64 },
+    /// The BPM popup's dial, dragged: the large digits, 1 BPM per px (right/up adds, left/down takes away).
+    TempoPop { x0: f32, y0: f32, t0: f64 },
     /// The song position slider's handle (`dx` = grab offset from its centre), or the button held on its track (the
     /// next step is due at `next`) (spec: ui/song-position-slider.md §3).
     SongPos { dx: f32 },
@@ -1049,6 +1057,8 @@ pub struct State {
     pub perf: crate::perf::Perf,
     /// The Tempo tapper: where it is, the count of taps, the pad's flash.
     pub tapper: crate::tapper::TapperUi,
+    /// The BPM popup: where it is, the count of taps, the TAP button's flash.
+    pub tempo_pop: crate::tempo_pop::TempoPopUi,
     /// The hover tooltip's bubble while it is up (`crate::tooltip`): the hovered control's hint and where the
     /// cursor rested. Runtime state; never saved.
     pub tooltip: Option<crate::tooltip::Tip>,
@@ -1603,6 +1613,7 @@ impl App {
                 cpu: crate::cpu::Cpu::saved(),
                 perf: crate::perf::Perf::default(),
                 tapper: Default::default(),
+                tempo_pop: Default::default(),
                 touch: Default::default(),
                 baby: Default::default(),
                 strum: Default::default(),
@@ -2118,7 +2129,7 @@ impl App {
             self.invalidate();
             return;
         }
-        let tool = |w: &Win| matches!(w, Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch);
+        let tool = |w: &Win| matches!(w, Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch | Win::Tempo);
         if let Some(&w) = self.state.z.last().filter(|w| !self.state.no_focus && tool(w)) {
             self.act(Action::CloseWin(w));
             self.invalidate();
@@ -3230,7 +3241,7 @@ impl App {
             .iter()
             .skip_while(|&&w| w != Win::Playlist)
             .skip(1)
-            .filter(|w| matches!(w, Win::Mixer | Win::PianoRoll | Win::ChannelRack | Win::Plugin | Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch))
+            .filter(|w| matches!(w, Win::Mixer | Win::PianoRoll | Win::ChannelRack | Win::Plugin | Win::Perf | Win::Tapper | Win::Touch | Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch | Win::Tempo))
             .map(|&w| Cover { bounds: self.win_bounds(w).outset(1.0), win: Some(w), solid: self.win_solid(w) })
             .collect();
         if !s.toolbar.hidden {
@@ -3261,6 +3272,7 @@ impl App {
             Win::Arp => Some(views::arpeggiate::rect(s)),
             Win::PianoDlg => Some(views::piano_dlg::rect(s)),
             Win::Pitch => Some(views::pitch_correct::rect(s)),
+            Win::Tempo => Some(views::tempo_pop::rect(s)),
             w => {
                 let ws = &s.wins[w.slot()?];
                 let r = s.win_rect(w);
@@ -3689,9 +3701,9 @@ impl App {
 
         // --- LEVEL 4: Sub-windows (Mixer, Piano Roll, Perf, Tapper) when frontmost ---
         match self.state.z.last().copied() {
-            // The piano roll's tool dialogs (Chop, Strum, Arpeggiate, ...) and the pitch corrector: closed as their
-            // own close button does.
-            Some(w @ (Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch)) => {
+            // The piano roll's tool dialogs (Chop, Strum, Arpeggiate, ...) and the pitch corrector, and the BPM
+            // popup: closed as their own close button does.
+            Some(w @ (Win::Strum | Win::Arp | Win::PianoDlg | Win::Pitch | Win::Tempo)) => {
                 self.act(Action::CloseWin(w));
                 return true;
             }
@@ -4125,6 +4137,72 @@ impl App {
         self.damage_win(Win::Tapper);
     }
 
+    /// A BPM popup button: a step button, the TAP button, or the dial's press.
+    fn tempo_pop_act(&mut self, a: crate::tempo_pop::TempoPopAct) {
+        use crate::tempo_pop::TempoPopAct;
+        match a {
+            TempoPopAct::Step(step) => {
+                // One undo step, "Tempo", per press (a press that changes nothing — the tempo is already at its
+                // clamp — leaves none: `history::tempo` records only a change).
+                let to = (self.state.tempo + f64::from(step)).clamp(10.0, 522.0);
+                crate::history::tempo(&mut self.state, to);
+                self.set_tempo(to);
+                self.damage_win(Win::Tempo);
+            }
+            TempoPopAct::Tap => {
+                // Counted like the Tempo tapper's pad, and always applied: a new tempo becomes the project tempo,
+                // and one count's taps are one undo step (`history::tap_tempo`).
+                let t = self.state.tempo_pop.clock();
+                let bpm = self.state.tempo_pop.count.tap(t);
+                let tp = &mut self.state.tempo_pop;
+                tp.flash_at = Some(std::time::Instant::now());
+                tp.flash = 1.0;
+                if bpm.is_none() {
+                    crate::history::end_tap_run(&mut self.state);
+                }
+                if let Some(bpm) = bpm {
+                    crate::history::tap_tempo(&mut self.state, bpm.clamp(10.0, 522.0));
+                    self.set_tempo(bpm);
+                }
+                self.damage_win(Win::Tempo);
+            }
+            TempoPopAct::Dial => {
+                // One undo step for the drag: a press that changes nothing leaves none (`history::settle` at the
+                // release, as the tempo box's drag does).
+                let s = &mut self.state;
+                crate::history::record(s, crate::history::TEMPO, crate::history::Snap::Tempo(s.tempo));
+                self.drag = Some(Drag::TempoPop { x0: self.mouse.0, y0: self.mouse.1, t0: s.tempo });
+            }
+        }
+    }
+
+    /// Open the BPM popup in front, centred over the main window and clamped to the screen, so it fits a phone
+    /// (the pitch dialog's clamp, for a much smaller window).
+    pub(crate) fn open_tempo_pop(&mut self) {
+        let s = &mut self.state;
+        let (w, h) = crate::views::tempo_pop::SIZE;
+        let wy = crate::views::work_y(s);
+        s.tempo_pop.pos = (
+            ((s.screen.0 - w) / 2.0).max(8.0).round(),
+            ((s.screen.1 - h) / 2.0).max(wy).round(),
+        );
+        s.tempo_pop.pos = (
+            s.tempo_pop.pos.0.clamp(8.0, (s.screen.0 - w).max(8.0)),
+            s.tempo_pop.pos.1.clamp(wy, (s.screen.1 - h).max(wy)),
+        );
+        s.raise(Win::Tempo);
+        self.invalidate();
+    }
+
+    /// Close the BPM popup: its tap count ends, so the next open starts a count of its own (and a later count's
+    /// taps are a step of their own, not a continuation of this one's).
+    pub(crate) fn close_tempo_pop(&mut self) {
+        self.state.tempo_pop.count = crate::tapper::Tapper::default();
+        crate::history::end_tap_run(&mut self.state);
+        self.state.hide(Win::Tempo);
+        self.invalidate();
+    }
+
     /// A key on a MIDI keyboard taps while the tapper is open (its pad's hint, §1), and so do a typing-keyboard note
     /// and a Touch controller press (§8); the keys of a chord tap once.
     pub(crate) fn key_tap(&mut self) {
@@ -4170,6 +4248,7 @@ impl App {
             Win::Arp => self.damage_rect(views::arpeggiate::bounds(&self.state)),
             Win::PianoDlg => self.damage_rect(views::piano_dlg::bounds(&self.state)),
             Win::Pitch => self.damage_rect(views::pitch_correct::bounds(&self.state)),
+            Win::Tempo => self.damage_rect(views::tempo_pop::bounds(&self.state)),
             Win::Playlist | Win::Mixer | Win::PianoRoll => self.damage_rect(self.state.win_area(w)),
             _ => self.invalidate(),
         }
@@ -4517,6 +4596,10 @@ impl App {
         if self.state.tapper.fade(now) && self.state.shown(Win::Tapper) {
             self.damage_rect(views::tapper::pad_rect(&self.state));
         }
+        // The BPM popup's TAP button fades back after a tap, the same way.
+        if self.state.tempo_pop.fade(now) && self.state.shown(Win::Tempo) {
+            self.damage_win(Win::Tempo);
+        }
         // Mixer meters (spec: ui/mixer.md §9): fall back after playback stops.
         let peaks = self.transport.take_track_peaks();
         if crate::mixer::feed_meters(&mut self.state, &peaks) && self.state.shown(Win::Mixer) {
@@ -4747,6 +4830,21 @@ impl App {
     /// wobble stays inside the slop, never paints a clip.
     pub(crate) fn touch_slop(&self) -> f32 {
         (Self::TOUCH_SLOP_PX as f32) / self.px_scale.max(1.0)
+    }
+
+    /// A drag's travel past the touch slop, on one axis: a finger's wobble inside it is no travel at all (a tap,
+    /// not a drag); past it the travel counts from the slop's edge, so the value follows the finger without a jump.
+    /// A mouse has no wobble: its travel counts whole.
+    fn past_slop(&self, d: f32) -> f32 {
+        if !self.touch_press {
+            return d;
+        }
+        let slop = self.touch_slop();
+        if d.abs() <= slop {
+            0.0
+        } else {
+            d - slop * d.signum()
+        }
     }
 
     /// The playlist takes the editing keys: it is shown and above the piano roll (or the piano roll is hidden),
@@ -6214,10 +6312,21 @@ impl App {
                 Drag::PickHue(r) => self.picker_hue(r, y),
                 Drag::WavePickSv(r) => self.wave_picker_sv(r, x, y),
                 Drag::WavePickHue(r) => self.wave_picker_hue(r, y),
-                Drag::Tempo { y0, t0, step } => {
-                    // Rounded to the box's thousandths, so repeated steps don't drift.
-                    let t = self.set_tempo(((t0 + f64::from(y0 - y).round() * step) * 1000.0).round() / 1000.0);
+                Drag::Tempo { x0, y0, t0, step } => {
+                    // Right / up adds, left / down takes away; rounded to the box's thousandths, so repeated steps
+                    // don't drift.
+                    let d = self.past_slop(x - x0) - self.past_slop(y - y0);
+                    let t = self.set_tempo(((t0 + f64::from(d).round() * step) * 1000.0).round() / 1000.0);
                     self.hint = Cow::Owned(format!("Tempo {t:.3} BPM"));
+                    self.damage_band(TEMPO_RECT);
+                    self.damage_band(HINT_RECT);
+                }
+                Drag::TempoPop { x0, y0, t0 } => {
+                    // The popup's dial: 1 BPM per px, right / up adds, left / down takes away.
+                    let d = self.past_slop(x - x0) - self.past_slop(y - y0);
+                    let t = self.set_tempo(((t0 + f64::from(d).round()) * 1000.0).round() / 1000.0);
+                    self.hint = Cow::Owned(format!("Tempo {t:.3} BPM"));
+                    self.damage_win(Win::Tempo);
                     self.damage_band(TEMPO_RECT);
                     self.damage_band(HINT_RECT);
                 }
@@ -6508,6 +6617,14 @@ impl App {
         if !matches!(action, Some(Action::ClipBar(_))) {
             self.state.playlist.clip_bar = None;
         }
+        // The BPM popup is transient too: a press outside it closes it (a press on the tempo box closes it and
+        // goes no further: the box is its toggle).
+        if self.state.shown(Win::Tempo) && !views::tempo_pop::bounds(&self.state).contains(x, y) {
+            self.close_tempo_pop();
+            if action == Some(Action::Tempo) {
+                return;
+            }
+        }
         // A touch press on a grid may become a long-press: remember what it hit and the undo
         // depth before it, so `mouse_down_right` can take back what the press did. A mouse
         // press leaves no mark.
@@ -6672,6 +6789,7 @@ impl App {
             Win::Arp => views::arpeggiate::bounds(&self.state),
             Win::PianoDlg => views::piano_dlg::bounds(&self.state),
             Win::Pitch => views::pitch_correct::bounds(&self.state),
+            Win::Tempo => views::tempo_pop::bounds(&self.state),
             Win::ChannelRack => views::rack::bounds(&self.state),
             w => self.state.win_rect(w).outset(5.0),
         }
@@ -6809,7 +6927,7 @@ impl App {
     /// True while a drag moves a value rather than the cursor (knobs, the tempo, scroll-bar right-drags): the shell
     /// hides the cursor and keeps it where the drag started, feeding relative movement.
     pub fn cursor_locked(&self) -> bool {
-        matches!(self.drag, Some(Drag::BarZoom { .. } | Drag::BarRows { .. } | Drag::Knob { .. } | Drag::Tempo { .. }))
+        matches!(self.drag, Some(Drag::BarZoom { .. } | Drag::BarRows { .. } | Drag::Knob { .. } | Drag::Tempo { .. } | Drag::TempoPop { .. }))
     }
 
     pub(crate) fn bar(&self, t: Scroll) -> Option<Bar> {
@@ -7556,6 +7674,14 @@ impl App {
             }
             Some(Drag::ZoomBox { x0, y0 }) => self.zoom_to(x0, y0),
             Some(Drag::SongPos { .. }) => self.song_pos_release(),
+            Some(Drag::Tempo { x0, y0, t0, .. }) => {
+                // A tap on the tempo box (the finger barely moved, and the tempo did not change): the BPM popup,
+                // not a drag. A real drag changed the tempo and leaves no popup.
+                let slop = if self.touch_press { self.touch_slop() } else { 4.0 };
+                if self.state.tempo == t0 && (self.mouse.0 - x0).abs() <= slop && (self.mouse.1 - y0).abs() <= slop {
+                    self.open_tempo_pop();
+                }
+            }
             Some(Drag::Bar(d)) => self.bar_drop(d),
             Some(Drag::PianoSplit { .. }) => crate::piano_split::save(self.state.piano.split),
             Some(Drag::BrowserSplit { .. }) => crate::browser::save_width(self.state.browser_w),
@@ -9243,6 +9369,7 @@ impl App {
             }
             Action::Perf(p) => self.perf_act(p),
             Action::Tapper(a) => self.tapper_act(a),
+            Action::TempoPop(a) => self.tempo_pop_act(a),
             Action::Touch(a) => self.touch_act(a),
             Action::Strum(a) => self.strum_act(a),
             Action::Arp(a) => self.arp_act(a),
@@ -9430,7 +9557,7 @@ impl App {
                 let step = [1.0, 0.1, 0.01, 0.001][n];
                 // One undo step for the drag: a press that changes nothing leaves none (`history::settle` at the release).
                 crate::history::record(s, crate::history::TEMPO, crate::history::Snap::Tempo(s.tempo));
-                self.drag = Some(Drag::Tempo { y0: self.mouse.1, t0: s.tempo, step });
+                self.drag = Some(Drag::Tempo { x0: self.mouse.0, y0: self.mouse.1, t0: s.tempo, step });
             }
             Action::SongPos => self.song_pos_press(),
             Action::Clock => {
@@ -9678,6 +9805,7 @@ impl App {
                     Win::Arp => s.arp.pos,
                     Win::PianoDlg => s.piano_dlg.pos[s.piano_dlg.tool.index()],
                     Win::Pitch => s.pitch_correct.pos,
+                    Win::Tempo => s.tempo_pop.pos,
                     Win::ChannelRack => s.rack_pos,
                     w => {
                         // Start from the rect as shown (kept on screen), then move it.
@@ -9755,6 +9883,7 @@ impl App {
                 s.hide(Win::Pitch);
                 self.invalidate();
             }
+            Action::CloseWin(Win::Tempo) => self.close_tempo_pop(),
             Action::CloseWin(w) => s.hide(w),
             Action::BrowserRow(_) | Action::BrowserTab(_) | Action::BrowserList | Action::BrowserCollapse | Action::BrowserReread | Action::BrowserMenu | Action::BrowserSearch | Action::BrowserSplitter => {}
             Action::BrowserPlugFilter(_) | Action::BrowserPlugCat(_) | Action::BrowserPlugStar(_) | Action::Picker(_) => {}
@@ -13169,6 +13298,10 @@ mod tests {
         app.mouse_down();
         app.mouse_up();
         assert_eq!(app.state.history.at(), steps, "a click on the tempo changes nothing: no step");
+        // The click opened the BPM popup; a tap on the tempo box shuts it again before the drag.
+        app.mouse_down();
+        app.mouse_up();
+        assert!(!app.state.shown(Win::Tempo), "the tap shut the popup");
         app.mouse_down();
         app.mouse_move(x, r.cy() - 10.0);
         app.mouse_move(x, r.cy() - 20.0);
@@ -13200,6 +13333,204 @@ mod tests {
             let want = 130.0 + 3.0 * step;
             assert!((app.state.tempo - want).abs() < 1e-9, "from x {x}: {} vs {want}", app.state.tempo);
         }
+    }
+
+    /// A tap on the tempo box's whole number, from its hit rect (scale-proof: the digits sit at a fixed fraction
+    /// of the box, while `tempo_digits` is in band px).
+    fn tempo_whole_point(app: &App) -> (f32, f32) {
+        let r = hit_rect(app, &Action::Tempo);
+        (r.x + r.w * 0.35, r.cy())
+    }
+
+    /// Tap the tempo box (a press and release with no move): opens the BPM popup when it is shut.
+    fn tap_tempo_box(app: &mut App, c: &mut Canvas) {
+        frame(app, c, None);
+        let (x, y) = tempo_whole_point(app);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        app.mouse_up();
+    }
+
+    /// The BPM popup (v0.13.20): a tap on the tempo box opens it — a drag does not — and a tap changes nothing and
+    /// leaves no undo step.
+    #[test]
+    fn tempo_box_tap_opens_the_bpm_popup() {
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut a, None);
+        let (t0, steps) = (app.state.tempo, app.state.history.at());
+        let (x, y) = tempo_whole_point(&app);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        app.mouse_up();
+        assert!(app.state.shown(Win::Tempo), "a tap opens the popup");
+        assert_eq!(app.state.tempo, t0, "a tap changes nothing");
+        assert_eq!(app.state.history.at(), steps, "a tap leaves no undo step");
+    }
+
+    /// The tempo box's drag is horizontal too (v0.13.20): right adds, left takes away, with the same step as a
+    /// vertical drag — and a drag leaves no popup behind.
+    #[test]
+    fn tempo_box_horizontal_drag_changes_the_tempo() {
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut a, None);
+        let t0 = app.state.tempo;
+        let (x, y) = tempo_whole_point(&app);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        app.mouse_move(x + 10.0, y);
+        assert_eq!(app.state.tempo, t0 + 10.0, "right adds");
+        app.mouse_move(x - 10.0, y);
+        assert_eq!(app.state.tempo, t0 - 10.0, "left takes away");
+        app.mouse_up();
+        assert!(!app.state.shown(Win::Tempo), "a drag leaves no popup");
+    }
+
+    /// A finger's tap wobbles inside the touch slop: the tempo stays, and the popup still opens (v0.13.20).
+    #[test]
+    fn tempo_box_touch_tap_with_wobble_opens_the_popup() {
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut a, None);
+        let t0 = app.state.tempo;
+        let (x, y) = tempo_whole_point(&app);
+        app.touch_press = true;
+        app.mouse_move(x, y);
+        app.mouse_down();
+        app.mouse_move(x + 5.0, y + 5.0);
+        app.mouse_up();
+        app.touch_press = false;
+        assert!(app.state.shown(Win::Tempo), "a wobbling finger tap still opens the popup");
+        assert_eq!(app.state.tempo, t0, "the wobble changed nothing");
+    }
+
+    /// The BPM popup, opened the way a tap opens it.
+    fn bpm_popup_app(c: &mut Canvas) -> App {
+        let mut app = App::new(None);
+        tap_tempo_box(&mut app, c);
+        assert!(app.state.shown(Win::Tempo), "the tap opened the popup");
+        frame(&mut app, c, None);
+        app
+    }
+
+    /// The popup's step buttons: each press is one undo step, "Tempo", and undo moves the tempo back.
+    #[test]
+    fn bpm_popup_step_buttons_are_undo_steps() {
+        use crate::tempo_pop::TempoPopAct;
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = bpm_popup_app(&mut a);
+        let (t0, steps) = (app.state.tempo, app.state.history.at());
+        let r = hit_rect(&app, &Action::TempoPop(TempoPopAct::Step(10)));
+        click(&mut app, &mut a, r);
+        assert_eq!(app.state.tempo, t0 + 10.0);
+        assert_eq!(app.state.history.at(), steps + 1, "one step per press");
+        assert_eq!(app.state.history.newest_done(), Some(crate::history::TEMPO));
+        let r = hit_rect(&app, &Action::TempoPop(TempoPopAct::Step(-1)));
+        click(&mut app, &mut a, r);
+        assert_eq!(app.state.tempo, t0 + 9.0);
+        assert_eq!(app.state.history.at(), steps + 2);
+        assert_eq!(crate::history::undo(&mut app.state).as_deref(), Some(crate::history::TEMPO));
+        assert_eq!(app.state.tempo, t0 + 10.0);
+        assert_eq!(crate::history::undo(&mut app.state).as_deref(), Some(crate::history::TEMPO));
+        assert_eq!(app.state.tempo, t0);
+    }
+
+    /// The popup's TAP button: counted like the Tempo tapper's pad — one tap sets nothing, the second sets the
+    /// tempo from the interval — and one count's taps are one undo step.
+    #[test]
+    fn bpm_popup_tap_sets_the_tempo_from_the_beat() {
+        use crate::tempo_pop::TempoPopAct;
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = bpm_popup_app(&mut a);
+        let (t0, steps) = (app.state.tempo, app.state.history.at());
+        app.state.tempo_pop.test_time = Some(0.0);
+        let r = hit_rect(&app, &Action::TempoPop(TempoPopAct::Tap));
+        click(&mut app, &mut a, r);
+        assert_eq!(app.state.tempo, t0, "one tap sets nothing");
+        assert_eq!(app.state.history.at(), steps, "one tap is no step");
+        app.state.tempo_pop.test_time = Some(0.5);
+        frame(&mut app, &mut a, None);
+        let r = hit_rect(&app, &Action::TempoPop(TempoPopAct::Tap));
+        click(&mut app, &mut a, r);
+        assert_eq!(app.state.tempo, 120.0, "two taps 0.5 s apart: 120 BPM");
+        assert_eq!(app.state.history.at(), steps + 1, "one count's taps are one step");
+        assert_eq!(crate::history::undo(&mut app.state).as_deref(), Some(crate::history::TEMPO));
+        assert_eq!(app.state.tempo, t0);
+    }
+
+    /// The popup's dial: dragging the large digits changes the tempo (right / up adds), one undo step for the drag,
+    /// and the popup stays open.
+    #[test]
+    fn bpm_popup_dial_drag_changes_the_tempo() {
+        use crate::tempo_pop::TempoPopAct;
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = bpm_popup_app(&mut a);
+        let (t0, steps) = (app.state.tempo, app.state.history.at());
+        let r = hit_rect(&app, &Action::TempoPop(TempoPopAct::Dial));
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down();
+        app.mouse_move(r.cx() + 10.0, r.cy());
+        assert_eq!(app.state.tempo, t0 + 10.0, "right adds");
+        app.mouse_move(r.cx(), r.cy() - 10.0);
+        assert_eq!(app.state.tempo, t0 + 10.0, "up adds the same");
+        app.mouse_up();
+        assert_eq!(app.state.history.at(), steps + 1, "one step for the dial drag");
+        assert!(app.state.shown(Win::Tempo), "the popup stays open after a dial drag");
+    }
+
+    /// The popup closes: its X, a press outside it, the tempo box toggling it shut, and Escape.
+    #[test]
+    fn bpm_popup_closes() {
+        use winit::keyboard::{Key, NamedKey};
+        let Ok(mut a) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = bpm_popup_app(&mut a);
+        // The X.
+        let close = hit_rect(&app, &Action::CloseWin(Win::Tempo));
+        click(&mut app, &mut a, close);
+        assert!(!app.state.shown(Win::Tempo), "the X closed the popup");
+        // Reopen, then a press outside it.
+        tap_tempo_box(&mut app, &mut a);
+        assert!(app.state.shown(Win::Tempo), "the tap reopened the popup");
+        frame(&mut app, &mut a, None);
+        app.mouse_move(100.0, 300.0);
+        app.mouse_down();
+        assert!(!app.state.shown(Win::Tempo), "a press outside closed the popup");
+        app.mouse_up();
+        // Reopen, then the tempo box toggles it shut on the press: no drag starts, and the release does not
+        // reopen it.
+        tap_tempo_box(&mut app, &mut a);
+        assert!(app.state.shown(Win::Tempo), "the tap reopened the popup");
+        frame(&mut app, &mut a, None);
+        let (x, y) = tempo_whole_point(&app);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        assert!(!app.state.shown(Win::Tempo), "the tempo box toggled the popup shut");
+        assert!(app.drag.is_none(), "the toggle press started no drag");
+        app.mouse_up();
+        assert!(!app.state.shown(Win::Tempo), "the toggle release left it shut");
+        // Reopen, then Escape.
+        tap_tempo_box(&mut app, &mut a);
+        assert!(app.state.shown(Win::Tempo), "the tap reopened the popup");
+        app.key(&Key::Named(NamedKey::Escape), false, false);
+        assert!(!app.state.shown(Win::Tempo), "Escape closed the popup");
+    }
+
+    /// The phone's logical screen (Poco X3 Pro, 2400x1080 at ~2.75 scale): the BPM popup fits it with room to
+    /// spare.
+    #[test]
+    fn bpm_popup_fits_a_phone_screen() {
+        let Ok(mut c) = Canvas::new(873, 393, 1.0) else { return };
+        let mut app = App::new(None);
+        tap_tempo_box(&mut app, &mut c);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.shown(Win::Tempo), "the tap opened the popup");
+        let pr = views::tempo_pop::rect(&app.state);
+        let (sw, sh) = app.state.screen;
+        assert!(
+            pr.x >= 0.0 && pr.y >= views::work_y(&app.state) && pr.right() <= sw && pr.bottom() <= sh,
+            "the popup {pr:?} fits the {sw}x{sh} screen"
+        );
     }
 
     #[test]

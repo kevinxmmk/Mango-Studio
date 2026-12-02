@@ -137,6 +137,7 @@ mod drum_chop;
 mod piano_dlg;
 mod arpeggiate;
 mod tapper;
+mod tempo_pop;
 mod touch;
 mod record;
 mod recent;

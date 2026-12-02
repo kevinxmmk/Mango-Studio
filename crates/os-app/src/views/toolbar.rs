@@ -421,7 +421,7 @@ fn transport(ui: &mut Ui, c: &Ctx) {
     }
     // Tempo.
     let tb = a.span(517.0, 570.0, 6.0, 34.0);
-    ui.hit(tb, Action::Tempo, "Tempo (drag up/down: the whole number, or the decimal place the drag starts on)");
+    ui.hit(tb, Action::Tempo, "Tempo (tap: the BPM popup; drag up/down or left/right: the whole number, or the decimal place the drag starts on)");
     if lemon {
         os_ui::kit::lemon::well(ui.c, t, tb, t.time_panel);
     } else {
