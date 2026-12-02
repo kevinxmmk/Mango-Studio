@@ -322,7 +322,8 @@ pub(crate) mod tests {
     }
 
     /// Opening a project from another computer whose samples lie beside it: the samples are found by name in the
-    /// project's folder, nothing is changed in the project, and only what is truly missing is listed.
+    /// project's folder and its subfolders, nothing is changed in the project, and only what is truly missing is
+    /// listed. A sample only Find samples... can reach, outside the project's folder, is relinked by it.
     #[test]
     fn samples_beside_the_project_are_found() {
         let dir = std::env::temp_dir().join(format!("os_missing_beside_{}", std::process::id()));
@@ -330,19 +331,26 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wav = wav(4410);
         std::fs::write(dir.join("Here.wav"), &wav).unwrap();
+        // A sample outside the project's folder: only Find samples... can reach it.
+        let far = std::env::temp_dir().join(format!("os_missing_far_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&far);
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("Far.wav"), &wav).unwrap();
         let mut app = App::new(None);
         app.state.project = crate::app::default_project();
         let a = crate::app::add_channel(&mut app.state.project);
         let b = crate::app::add_channel(&mut app.state.project);
+        let c = crate::app::add_channel(&mut app.state.project);
         app.state.project.channels[a].sample_path = Some(r"C:\Users\someone\AppData\Local\Temp\Image-Line\x\Here.wav".into());
         app.state.project.channels[b].sample_path = Some(r"C:\Users\someone\Downloads\Gone.wav".into());
         app.state.file = None;
+        app.state.project.channels[c].sample_path = Some("/nowhere/at/all/Far.wav".into());
         app.save_to(dir.join("Song.flp"));
         app.plugins = crate::plugins::Plugins::default();
         app.plugins.available = crate::plugins::builtin();
         app.open(dir.join("Song.flp"));
         let missing = missing_samples(&app.state);
-        assert_eq!(missing.iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![b], "only the sample that is nowhere");
+        assert_eq!(missing.iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![b, c], "only the samples that are nowhere");
         assert_eq!(crate::plugins::resolve_sample(app.state.project.channels[a].sample_path.as_deref().unwrap()), dir.join("Here.wav").to_string_lossy());
         let t0 = Instant::now();
         while app.loading() && t0.elapsed() < Duration::from_secs(20) {
@@ -350,21 +358,26 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!app.unsaved(), "finding a sample by name changes nothing");
-        // The box lists Gone.wav; Find samples... in a folder that has it relinks the channel.
+        // The box lists Gone.wav; a sample that turns up in a subfolder of the project's folder is found by name
+        // without Find samples, and the project is still unchanged.
         assert!(app.state.dialogs.last().is_some_and(|d| matches!(&d.body, crate::dialog::Body::Msg(m) if m.plain().contains("Gone.wav"))));
         app.state.dialogs.clear();
         std::fs::create_dir_all(dir.join("elsewhere/deep")).unwrap();
         std::fs::write(dir.join("elsewhere/deep/Gone.wav"), &wav).unwrap();
-        search(&mut app, dir.join("elsewhere"));
+        assert_eq!(missing_samples(&app.state).iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![c], "the subfolder's sample is found by name, the far one is not");
+        assert!(!app.unsaved(), "finding a sample by name changes nothing");
+        // Find samples... in a folder outside the project still relinks the channel that needs it.
+        search(&mut app, far.clone());
         let t0 = Instant::now();
         while app.missing.search.is_some() && t0.elapsed() < Duration::from_secs(20) {
             tick(&mut app);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(missing_samples(&app.state).is_empty(), "{:?}", app.state.message);
-        assert_eq!(app.state.project.channels[b].sample_path.as_deref(), Some(dir.join("elsewhere").join("deep").join("Gone.wav").to_string_lossy().as_ref()));
+        assert_eq!(app.state.project.channels[c].sample_path.as_deref(), Some(far.join("Far.wav").to_string_lossy().as_ref()));
         assert!(app.unsaved(), "a relinked sample is a change to save");
         os_engine::sample::set_search_folders(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&far);
     }
 }
