@@ -13617,6 +13617,94 @@ mod tests {
         assert_eq!(p.notes.iter().map(|nt| nt.key).collect::<Vec<_>>(), vec![60, 60]);
     }
 
+    /// The user's flow (v0.13.14, the freeze report): pick "Pitch corrector" from the audio clip's
+    /// menu, then tap the dialog's buttons. The menu must close when its item is picked, and the
+    /// first tap on the dialog must act — not just close the leftover menu.
+    #[test]
+    fn pitch_dialog_taps_work_after_menu_pick() {
+        use crate::pitch_correct::PCAct;
+        use crate::playlist as pl;
+        let path = std::env::temp_dir().join(format!("os_pitch_tap_{}.wav", std::process::id()));
+        write_sine_wav(&path, 440.0, 1.0);
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        let clip = pl::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
+        // Open the clip's menu the way the UI does, then pick "Pitch corrector" in it.
+        let menu = pl::clip_menu(&app.state, clip, 0.0, 0.0);
+        let idx = menu.items.iter().position(|it| it.label == "Pitch corrector").expect("the entry");
+        app.state.playlist.popup = Some(menu);
+        frame(&mut app, &mut c, None);
+        let item = hit_rect(&app, &Action::PlPopup(idx));
+        click(&mut app, &mut c, item);
+        assert!(app.state.shown(Win::Pitch), "the dialog opened");
+        assert!(app.state.playlist.popup.is_none(), "picking a menu item closes the menu");
+        // Wait for the analysis, as the menu test does.
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state.pitch_correct_job.is_none(), "the analysis finished");
+        assert_eq!(app.state.pitch_correct.notes.len(), 1, "one steady note");
+        // The first tap on "Datarin" flattens the note to C3 — it must act, not just close a menu.
+        frame(&mut app, &mut c, None);
+        let flat = hit_rect(&app, &Action::Pitch(PCAct::Flatten));
+        click(&mut app, &mut c, flat);
+        assert_eq!(
+            app.state.pitch_correct.notes.iter().map(|n| n.target).collect::<Vec<_>>(),
+            vec![48.0],
+            "the first tap flattened to C3"
+        );
+        // The close X hides the dialog.
+        let close = hit_rect(&app, &Action::CloseWin(Win::Pitch));
+        click(&mut app, &mut c, close);
+        assert!(!app.state.shown(Win::Pitch), "the X closed the dialog");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The phone's logical screen (Poco X3 Pro, 2400x1080 at ~2.75 scale): the 720x480 dialog is
+    /// taller than the screen, so its bottom — the status line and the grid's lower rows — is cut off.
+    #[test]
+    fn pitch_dialog_fits_a_phone_screen() {
+        let Ok(mut c) = Canvas::new(873, 393, 1.0) else { return };
+        let mut app = pitch_dialog();
+        frame(&mut app, &mut c, None);
+        app.open_pitch();
+        frame(&mut app, &mut c, None);
+        let r = app.state.pitch_correct.rect();
+        let (sw, sh) = app.state.screen;
+        assert!(r.right() <= sw, "the dialog fits the screen's width: {r:?} on {sw}x{sh}");
+        assert!(r.bottom() <= sh, "the dialog fits the screen's height: {r:?} on {sw}x{sh}");
+        // The keys strip, the toolbar buttons and the close X are all inside the screen.
+        let g = app.state.pitch_correct.grid_rect();
+        assert!(g.y >= 0.0 && g.bottom() <= sh, "the grid is on screen: {g:?}");
+    }
+
+    #[test]
+    fn pitch_dialog_toolbar_wraps_on_a_narrow_screen() {
+        // A portrait phone (393x873 logical): the dialog is narrow, so the toolbar must wrap
+        // to two rows and every button must still be inside the dialog.
+        let Ok(mut c) = Canvas::new(393, 873, 1.0) else { return };
+        let mut app = pitch_dialog();
+        frame(&mut app, &mut c, None);
+        app.open_pitch();
+        frame(&mut app, &mut c, None);
+        let pc = &app.state.pitch_correct;
+        let rows = pc.tool_rows();
+        assert!(rows.len() >= 2, "the toolbar wraps on a narrow dialog: {} rows", rows.len());
+        assert_eq!(rows.iter().map(|r| r.len()).sum::<usize>(), 8, "all eight buttons are laid out");
+        let r = pc.rect();
+        for (ri, row) in rows.iter().enumerate() {
+            for &(bx, w) in row {
+                let b = Rect::new(r.x + bx, r.y + 30.0 + ri as f32 * 26.0, w, 22.0);
+                assert!(b.x >= r.x && b.right() <= r.right() && b.y >= r.y && b.bottom() <= r.bottom(), "button inside the dialog: {b:?} in {r:?}");
+            }
+        }
+    }
+
     /// Every knob and fader the main window draws (toolbar, mixer, its equaliser and sends, channel rack) goes back to
     /// its default with a middle click and with Reset, the first entry of its right-click menu (spec: ui/knobs.md,
     /// ui/mixer.md §6.3, ui/channel-rack.md §19).

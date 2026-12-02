@@ -74,32 +74,40 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         ui.c.fill_rect(win.inset(1.0), bg);
     }
     ui.hit(win, Action::Swallow, "");
-    ui.hit(at(1.0, 1.0, pc::SIZE.0 - 30.0, 26.0), Action::WinDrag(Win::Pitch), "");
+    ui.hit(at(1.0, 1.0, win.w - 30.0, 26.0), Action::WinDrag(Win::Pitch), "");
     let title = if p.name.is_empty() { "Pitch corrector".to_string() } else { format!("Pitch corrector - {}", p.name) };
     label(ui, Font::new(17), x0 + 7.0, y0 + 14.0, -1, t.text, &title);
-    let close = at(pc::SIZE.0 - 19.0, 10.0, 10.0, 10.0);
+    let close = at(win.w - 19.0, 10.0, 10.0, 10.0);
     let hov = ui.hit(close.outset(4.0), Action::CloseWin(Win::Pitch), "Close");
     icons::draw(ui.c, Icon::Close, close.outset(1.0), if hov { t.tx(0xffffff) } else { t.glyph });
 
-    // Toolbar: flatten, transpose, harmony, place.
+    // Toolbar: flatten, transpose, harmony, place. It wraps to a second row on a narrow
+    // dialog (portrait phone), so every button stays inside the dialog.
     let has = p.track.is_some() && !p.notes.is_empty();
     let busy = p.busy.is_some();
-    let by = 30.0f32;
-    let mut bx = 8.0f32;
-    let mut next = |w: f32| {
-        let r = at(bx, by, w, 22.0);
-        bx += w + 6.0;
-        r
-    };
-    cycle(ui, next(52.0), &pc::sci_name(p.flatten), PCAct::FlattenCycle, "The note Flatten flattens to (C2–C5)");
-    button(ui, next(64.0), "Datarin", PCAct::Flatten, "Flatten every note to the chosen note", has && !busy);
-    button(ui, next(26.0), "-1", PCAct::Transpose(-1), "Shift every note down a semitone", has && !busy);
-    button(ui, next(26.0), "+1", PCAct::Transpose(1), "Shift every note up a semitone", has && !busy);
-    let sign = if p.harmony >= 0 { "+" } else { "" };
-    cycle(ui, next(52.0), &format!("{sign}{}", p.harmony), PCAct::HarmonyCycle, "The harmony interval (+3/+4/+5/+7/+12/−5/−12)");
-    button(ui, next(92.0), "Buat Harmoni", PCAct::MakeHarmony, "Render a harmony layer at the chosen interval", has && !busy);
-    button(ui, next(118.0), "Pasang ke Track", PCAct::PlaceAudio, "Render the correction and place it as an audio clip", has && !busy);
-    button(ui, next(92.0), "Pasang MIDI", PCAct::PlaceMidi, "Place the corrected notes as a MIDI pattern", has && !busy);
+    let rows = p.tool_rows();
+    let mut i = 0;
+    for (ri, row) in rows.iter().enumerate() {
+        let by = 30.0 + ri as f32 * 26.0;
+        for &(bx, w) in row {
+            let r = at(bx, by, w, 22.0);
+            match i {
+                0 => cycle(ui, r, &pc::sci_name(p.flatten), PCAct::FlattenCycle, "The note Flatten flattens to (C2–C5)"),
+                1 => button(ui, r, "Datarin", PCAct::Flatten, "Flatten every note to the chosen note", has && !busy),
+                2 => button(ui, r, "-1", PCAct::Transpose(-1), "Shift every note down a semitone", has && !busy),
+                3 => button(ui, r, "+1", PCAct::Transpose(1), "Shift every note up a semitone", has && !busy),
+                4 => {
+                    let sign = if p.harmony >= 0 { "+" } else { "" };
+                    cycle(ui, r, &format!("{sign}{}", p.harmony), PCAct::HarmonyCycle, "The harmony interval (+3/+4/+5/+7/+12/−5/−12)");
+                }
+                5 => button(ui, r, "Buat Harmoni", PCAct::MakeHarmony, "Render a harmony layer at the chosen interval", has && !busy),
+                6 => button(ui, r, "Pasang ke Track", PCAct::PlaceAudio, "Render the correction and place it as an audio clip", has && !busy),
+                7 => button(ui, r, "Pasang MIDI", PCAct::PlaceMidi, "Place the corrected notes as a MIDI pattern", has && !busy),
+                _ => unreachable!(),
+            }
+            i += 1;
+        }
+    }
 
     // The grid.
     let g = p.grid_rect();
@@ -119,7 +127,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     // Status line.
     let msg = p.message.as_deref().unwrap_or("");
     if !msg.is_empty() {
-        label(ui, Font::new(13), x0 + 8.0, y0 + pc::SIZE.1 - 12.0, -1, t.text_dim, msg);
+        label(ui, Font::new(13), x0 + 8.0, y0 + win.h - 12.0, -1, t.text_dim, msg);
     }
 }
 
@@ -140,54 +148,47 @@ fn draw_grid(ui: &mut Ui, s: &State, g: Rect) {
         if y >= g.y && y <= g.bottom() {
             let is_c = m.rem_euclid(12) == 0;
             ui.c.line(g.x, y, g.right(), y, 1.0, t.s(if is_c { 0x3a4043 } else { 0x2a2e30 }));
-            // The keys strip: white keys pale, black keys dark, C labelled.
+            // The keys strip: white keys pale (they were near-invisible dark grey on a phone),
+            // black keys dark, C labelled in dark on the pale key.
             let ky = p.y_of(m as f64 + 1.0);
             let kh = p.y_of(m as f64) - ky;
             let black = matches!(m.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
-            ui.c.fill_rect(Rect::new(g.x - pc::KEYS_W, ky, pc::KEYS_W, kh), t.s(if black { 0x141617 } else { 0x3a3e40 }));
+            ui.c.fill_rect(Rect::new(g.x - pc::KEYS_W, ky, pc::KEYS_W, kh), t.s(if black { 0x141617 } else { 0x9aa0a6 }));
             if is_c {
-                label(ui, Font::new(11), g.x - 4.0, ky + kh / 2.0, 1, t.text_dim, &pitch::note_name(m));
+                label(ui, Font::new(11), g.x - 4.0, ky + kh / 2.0, 1, t.s(0x1e2122), &pitch::note_name(m));
             }
         }
         m += 1;
     }
     // The waveform behind (the peaks, scaled to the grid's height, centred).
-    if !p.peaks.is_empty() {
-        let n = p.peaks.len() as f64;
-        let mid = g.y + g.h / 2.0;
-        let amp = g.h / 2.0 * 0.92;
-        let mut x = g.x;
-        while x < g.right() {
-            let secs = p.secs_of(x);
-            let idx = ((secs / p.secs().max(0.001)) * n).floor() as usize;
-            if let Some(&(mn, mx)) = p.peaks.get(idx.min(p.peaks.len() - 1)) {
-                let y0 = mid - mx * amp;
-                let y1 = mid - mn * amp;
-                if y1 > y0 {
-                    ui.c.line(x, y0.max(g.y), x, y1.min(g.bottom()), 1.0, t.s(0x4a5257));
-                }
-            }
-            x += 1.0;
-        }
-    }
-    // The sung pitch curve.
-    let mut pts: Vec<(f32, f32)> = Vec::new();
-    for (fi, &f) in track.f0.iter().enumerate() {
-        if f <= 0.0 {
-            if pts.len() > 1 {
-                ui.c.polyline(&pts, 1.5, t.h(CURVE));
-            }
-            pts.clear();
+    waveform(ui, p, g, g.x, g.right(), t.s(0x4a5257));
+    // The sung pitch curve across the whole grid.
+    curve(ui, p, track, 0, track.f0.len(), t.h(CURVE));
+    // The note blocks, NewTone-style: a soft orange box with the sung pitch curve and the
+    // waveform inside it (the v0.13.14 grid drew the curve over the whole grid and the opaque
+    // blocks over it, so the curve vanished inside the blocks; on a real acapella the blocks
+    // themselves were missing too). The blocks are drawn before the result line, and their
+    // hits are registered here so a drag lands on the visible block.
+    for (i, n) in p.notes.iter().enumerate() {
+        let r = p.note_rect(n);
+        if r.right() < g.x || r.x > g.right() {
             continue;
         }
-        let x = p.x_of(track.frame_secs(fi));
-        if x < g.x || x > g.right() {
-            continue;
+        let sel = p.selected == Some(i);
+        ui.c.fill_rect(r, t.h(BLOCK));
+        ui.c.stroke_rrect(r, 1.0, 1.0, t.h(if sel { BLOCK_SEL } else { 0x8a5a28 }));
+        // The curve and the waveform inside the block, clipped to it.
+        ui.c.push_clip(r);
+        waveform(ui, p, g, r.x.max(g.x), r.right().min(g.right()), t.s(0xd8dde2));
+        curve(ui, p, track, n.s, n.e, t.s(0x3a2408));
+        ui.c.pop_clip();
+        let hov = ui.hit(r, Action::Pitch(PCAct::Note(i)), "Drag up or down to correct the note");
+        if hov && !sel {
+            ui.c.stroke_rrect(r, 1.0, 1.5, t.tx(0xffffff));
         }
-        pts.push((x, p.y_of(psola::midi_of(f64::from(f)))));
-    }
-    if pts.len() > 1 {
-        ui.c.polyline(&pts, 1.5, t.h(CURVE));
+        if r.w > 18.0 {
+            label(ui, Font::new(11), r.cx(), r.cy(), 0, t.s(0x1a1208), &pitch::note_name(n.target.round() as i32));
+        }
     }
     // The result line (the pitch after correction).
     if !p.curve.is_empty() {
@@ -211,21 +212,53 @@ fn draw_grid(ui: &mut Ui, s: &State, g: Rect) {
             ui.c.polyline(&pts, 1.5, t.h(RESULT));
         }
     }
-    // The note blocks (topmost first so the hits land on the visible one).
-    for (i, n) in p.notes.iter().enumerate() {
-        let r = p.note_rect(n);
-        if r.right() < g.x || r.x > g.right() {
+}
+
+/// The waveform's peak columns for `x0..x1` (1 px columns, scaled to the grid's height).
+fn waveform(ui: &mut Ui, p: &pc::PitchCorrectUi, g: Rect, x0: f32, x1: f32, col: Color) {
+    if p.peaks.is_empty() {
+        return;
+    }
+    let n = p.peaks.len() as f64;
+    let mid = g.y + g.h / 2.0;
+    let amp = g.h / 2.0 * 0.92;
+    let mut x = x0;
+    while x < x1 {
+        let secs = p.secs_of(x);
+        let idx = ((secs / p.secs().max(0.001)) * n).floor() as usize;
+        if let Some(&(mn, mx)) = p.peaks.get(idx.min(p.peaks.len() - 1)) {
+            let y0 = mid - mx * amp;
+            let y1 = mid - mn * amp;
+            if y1 > y0 {
+                ui.c.line(x, y0.max(g.y), x, y1.min(g.bottom()), 1.0, col);
+            }
+        }
+        x += 1.0;
+    }
+}
+
+/// The sung pitch curve for frames `s..e`, breaking at unvoiced frames and at the grid's edges.
+fn curve(ui: &mut Ui, p: &pc::PitchCorrectUi, track: &psola::PitchTrack, s: usize, e: usize, col: Color) {
+    let g = p.grid_rect();
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut flush = |pts: &mut Vec<(f32, f32)>| {
+        if pts.len() > 1 {
+            ui.c.polyline(pts, 1.5, col);
+        }
+        pts.clear();
+    };
+    for fi in s..e.min(track.f0.len()) {
+        let f = track.f0[fi];
+        if f <= 0.0 {
+            flush(&mut pts);
             continue;
         }
-        let sel = p.selected == Some(i);
-        ui.c.fill_rect(r, t.h(BLOCK));
-        ui.c.stroke_rrect(r, 1.0, 1.0, t.h(if sel { BLOCK_SEL } else { 0x8a5a28 }));
-        let hov = ui.hit(r, Action::Pitch(PCAct::Note(i)), "Drag up or down to correct the note");
-        if hov && !sel {
-            ui.c.stroke_rrect(r, 1.0, 1.5, t.tx(0xffffff));
+        let x = p.x_of(track.frame_secs(fi));
+        if x < g.x || x > g.right() {
+            flush(&mut pts);
+            continue;
         }
-        if r.w > 18.0 {
-            label(ui, Font::new(11), r.cx(), r.cy(), 0, t.s(0x1a1208), &pitch::note_name(n.target.round() as i32));
-        }
+        pts.push((x, p.y_of(psola::midi_of(f64::from(f)))));
     }
+    flush(&mut pts);
 }

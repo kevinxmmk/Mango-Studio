@@ -34,12 +34,15 @@ pub fn sci_name(midi: i32) -> String {
     format!("{}{}", NAMES[midi.rem_euclid(12) as usize], midi.div_euclid(12) - 1)
 }
 
-/// The dialog's size (logical px).
+/// The dialog's default size (logical px); clamped to the screen in `open_pitch`, so it never
+/// covers a phone screen (720x480 hid the status line and the lower grid on a ~873x393 screen).
 pub const SIZE: (f32, f32) = (720.0, 480.0);
 /// The keys strip's width (logical px).
 pub const KEYS_W: f32 = 46.0;
-/// The toolbar's height under the title bar (logical px).
-pub const TOOL_H: f32 = 30.0;
+/// The toolbar's button widths, in order: Flatten cycle, Datarin, -1, +1, Harmony cycle,
+/// Buat Harmoni, Pasang ke Track, Pasang MIDI. The toolbar wraps to a second row when the
+/// dialog is too narrow for one (see `tool_rows`).
+pub const TOOL_WS: [f32; 8] = [52.0, 64.0, 26.0, 26.0, 52.0, 92.0, 118.0, 92.0];
 /// The status line's height at the bottom (logical px).
 pub const STATUS_H: f32 = 24.0;
 
@@ -56,6 +59,8 @@ pub enum Busy {
 pub struct PitchCorrectUi {
     /// Top-left corner (logical px).
     pub pos: (f32, f32),
+    /// The dialog's size (logical px): `SIZE` clamped to the screen in `open_pitch`.
+    pub size: (f32, f32),
     pub placed: bool,
     /// The source clip's playlist index and channel.
     pub clip: usize,
@@ -95,6 +100,7 @@ impl Default for PitchCorrectUi {
     fn default() -> Self {
         PitchCorrectUi {
             pos: (0.0, 0.0),
+            size: SIZE,
             placed: false,
             clip: 0,
             ch: 0,
@@ -125,13 +131,34 @@ impl Default for PitchCorrectUi {
 impl PitchCorrectUi {
     /// The dialog's rect.
     pub fn rect(&self) -> Rect {
-        Rect::new(self.pos.0, self.pos.1, SIZE.0, SIZE.1)
+        Rect::new(self.pos.0, self.pos.1, self.size.0, self.size.1)
+    }
+
+    /// The toolbar's rows of (x offset, width) per button, wrapping when the dialog is too
+    /// narrow for one row (a portrait phone), so every button stays inside the dialog.
+    pub fn tool_rows(&self) -> Vec<Vec<(f32, f32)>> {
+        let mut rows: Vec<Vec<(f32, f32)>> = vec![Vec::new()];
+        let mut bx = 8.0f32;
+        for &w in &TOOL_WS {
+            if bx + w > self.size.0 - 8.0 && !rows.last().unwrap().is_empty() {
+                rows.push(Vec::new());
+                bx = 8.0;
+            }
+            rows.last_mut().unwrap().push((bx, w));
+            bx += w + 6.0;
+        }
+        rows
+    }
+
+    /// The toolbar's height under the title bar (logical px): 30 for one row, +26 per extra row.
+    pub fn tool_h(&self) -> f32 {
+        30.0 + (self.tool_rows().len() as f32 - 1.0) * 26.0
     }
 
     /// The pitch grid's rect (inside the dialog, right of the keys strip).
     pub fn grid_rect(&self) -> Rect {
         let r = self.rect();
-        Rect::new(r.x + KEYS_W, r.y + 26.0 + TOOL_H, r.w - KEYS_W - 6.0, r.h - 26.0 - TOOL_H - STATUS_H - 4.0)
+        Rect::new(r.x + KEYS_W, r.y + 26.0 + self.tool_h(), r.w - KEYS_W - 6.0, r.h - 26.0 - self.tool_h() - STATUS_H - 4.0)
     }
 
     /// The keys strip's rect (left of the grid).
@@ -425,15 +452,26 @@ impl App {
     /// it was left).
     pub(crate) fn open_pitch(&mut self) {
         let s = &mut self.state;
+        // Clamp the dialog to the screen: at most ~90% of the width and the height below the
+        // toolbar, so the keys, every button and the status line stay on screen on a phone
+        // (720x480 hid the status line and the lower grid on a ~873x393 phone screen).
+        // The position is clamped too, so a reopen after a rotation never lands off-screen.
+        let wy = crate::views::work_y(s);
+        let w = SIZE.0.min((s.screen.0 - 16.0).max(320.0));
+        let h = SIZE.1.min((s.screen.1 - wy - 8.0).max(240.0));
+        s.pitch_correct.size = (w, h);
         if !s.shown(crate::app::Win::Pitch) {
             if !s.pitch_correct.placed {
-                let (w, h) = SIZE;
                 s.pitch_correct.pos = (
-                    ((s.screen.0 - w) / 2.0).max(0.0).round(),
-                    ((s.screen.1 - h) / 2.0).max(crate::views::work_y(s)).round(),
+                    ((s.screen.0 - w) / 2.0).max(8.0).round(),
+                    ((s.screen.1 - h) / 2.0).max(wy).round(),
                 );
                 s.pitch_correct.placed = true;
             }
+            s.pitch_correct.pos = (
+                s.pitch_correct.pos.0.clamp(8.0, (s.screen.0 - w).max(8.0)),
+                s.pitch_correct.pos.1.clamp(wy, (s.screen.1 - h).max(wy)),
+            );
         }
         s.raise(crate::app::Win::Pitch);
         self.invalidate();

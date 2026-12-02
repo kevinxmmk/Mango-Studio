@@ -644,9 +644,41 @@ pub fn analyze(x: &[f32], sr: u32) -> (PitchTrack, Vec<Note>) {
     }
     let track = PitchTrack { sr, hop, f0, rms, env };
     let mut notes = segment(&track);
+    if notes.is_empty() {
+        // A real acapella can defeat the segmentation (heavy vibrato, reverb, octave wobble)
+        // while the tracker still hears pitch: without this the dialog shows an empty grid
+        // and every button is dead — the "frozen" dialog of v0.13.14. Fall back to one rough
+        // note per voiced run (median pitch), so there is always something to drag.
+        notes = fallback_notes(&track);
+    }
     extend_edges(x, &track, &mut notes);
     snap_targets(&mut notes);
     (track, notes)
+}
+
+/// Last resort when `segment` finds nothing but the tracker heard pitch: one note per voiced
+/// run, at the run's median pitch. The blocks are rough, but they are draggable — an empty
+/// grid leaves the user with a dialog whose every button is dead.
+fn fallback_notes(track: &PitchTrack) -> Vec<Note> {
+    // Shorter than a real note, but long enough to be a pitch blip rather than noise.
+    const MIN_RUN: usize = 4;
+    let mut notes = Vec::new();
+    let mut i = 0;
+    while i < track.f0.len() {
+        while i < track.f0.len() && track.f0[i] == 0.0 {
+            i += 1;
+        }
+        let s = i;
+        while i < track.f0.len() && track.f0[i] > 0.0 {
+            i += 1;
+        }
+        if i - s >= MIN_RUN {
+            let mut midis: Vec<f64> = (s..i).map(|k| midi_of(f64::from(track.f0[k]))).collect();
+            midis.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            notes.push(Note::new(s, i, midis[midis.len() / 2], 0.0));
+        }
+    }
+    notes
 }
 
 /// Extend a note's edges into voiced parts the tracker only caught late: at a word's start (a voiced
@@ -1851,6 +1883,123 @@ mod tests {
         assert!((notes[1].midi - 72.0).abs() < 0.15, "C5 second, got {}", notes[1].midi);
         assert_eq!(notes[0].target as i32, 69);
         assert_eq!(notes[1].target as i32, 72);
+    }
+
+    /// A sung phrase, as a voice (not a lab sine): harmonics, 5.5 Hz vibrato, syllable gaps and
+    /// breath-level noise between syllables. The segmentation must still find the notes — a real
+    /// acapella (v0.13.14) showed its pitch curve but no note blocks at all.
+    fn vocal(notes: &[(f64, f64)]) -> Vec<f32> {
+        let rate = 44100usize;
+        let mut x: Vec<f32> = Vec::new();
+        for &(midi, secs) in notes {
+            let f0 = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
+            let n = (rate as f64 * secs) as usize;
+            let fade = (rate as f64 * 0.03) as usize;
+            // The phase is the integral of the (vibrato-varying) frequency: `f * t` would
+            // chirp the pitch by `t * f'(t)` (up to ~120 Hz mid-note) and is not a vibrato.
+            let mut phase = 0.0f64;
+            for i in 0..n {
+                let t = i as f64 / rate as f64;
+                // Vibrato: +/-0.4 semitones at 5.5 Hz.
+                let vib = 0.4 * (2.0 * PI * 5.5 * t).sin();
+                let f = f0 * 2f64.powf(vib / 12.0);
+                phase += 2.0 * PI * f / rate as f64;
+                let mut s = 0.0;
+                for (h, a) in [(1.0, 1.0), (2.0, 0.5), (3.0, 0.28), (4.0, 0.14)] {
+                    s += a * (h * phase).sin();
+                }
+                let w = if i < fade { i as f64 / fade as f64 } else if i >= n - fade { (n - i) as f64 / fade as f64 } else { 1.0 };
+                x.push((0.32 * w * s) as f32);
+            }
+            // A breath gap between syllables (120 ms of near-silence with faint noise).
+            let gap = (rate as f64 * 0.12) as usize;
+            let mut seed = 1234567u32;
+            for _ in 0..gap {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                let nz = ((seed >> 16) as f32 / 32768.0 - 1.0) * 0.004;
+                x.push(nz);
+            }
+        }
+        x
+    }
+
+    #[test]
+    fn a_sung_phrase_segments_into_notes() {
+        let x = vocal(&[(69.0, 0.7), (72.0, 0.7), (76.0, 0.7)]);
+        let (track, notes) = analyze(&x, 44100);
+        let voiced = track.f0.iter().filter(|&&f| f > 0.0).count();
+        assert!(voiced as f64 / track.frames() as f64 > 0.5, "mostly voiced: {voiced}/{}", track.frames());
+        assert_eq!(notes.len(), 3, "three sung notes, got {notes:?}");
+        assert!((notes[0].midi - 69.0).abs() < 0.3, "A4 first, got {}", notes[0].midi);
+        assert!((notes[1].midi - 72.0).abs() < 0.3, "C5 second, got {}", notes[1].midi);
+        assert!((notes[2].midi - 76.0).abs() < 0.3, "E5 third, got {}", notes[2].midi);
+    }
+
+    /// Diagnostic (run with --nocapture): where do the notes die on a realistic vocal?
+    /// Prints the voiced share, the longest voiced run, the f0 midi range, and every note found.
+    #[test]
+    fn vocal_segmentation_diag() {
+        let x = vocal(&[(69.0, 0.7), (72.0, 0.7), (76.0, 0.7)]);
+        let (track, notes) = analyze(&x, 44100);
+        let frames = track.frames();
+        let voiced = track.f0.iter().filter(|&&f| f > 0.0).count();
+        let mut longest = 0usize;
+        let mut run = 0usize;
+        for &f in track.f0.iter() {
+            if f > 0.0 {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let midis: Vec<f64> = track.f0.iter().filter(|&&f| f > 0.0).map(|&f| 69.0 + 12.0 * (f64::from(f) / 440.0).log2()).collect();
+        let (lo, hi) = midis.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &m| (a.min(m), b.max(m)));
+        eprintln!("DIAG frames={frames} voiced={voiced} ({:.0}%) longest_run={longest} frames f0_midi=[{lo:.1},{hi:.1}] notes={}", 100.0 * voiced as f64 / frames as f64, notes.len());
+        for n in &notes {
+            eprintln!("DIAG note midi={:.2} target={:.1} frames {}..{} ({:.0} ms)", n.midi, n.target, n.s, n.e, (n.e - n.s) as f64 * 5.8);
+        }
+    }
+
+    /// The fallback itself: a hand-built track with two voiced runs gives two notes at the
+    /// runs' median pitches, and a 3-frame blip is ignored.
+    #[test]
+    fn fallback_notes_from_voiced_runs() {
+        let mut f0 = vec![0.0f32; 3];
+        f0.extend([440.0; 20]);
+        f0.extend([0.0; 5]);
+        f0.extend([523.25; 20]);
+        f0.extend([0.0; 3]);
+        f0.extend([440.0; 3]);
+        let n = f0.len();
+        let track = PitchTrack { sr: 44100, hop: 256, f0, rms: vec![0.5; n], env: vec![0.5; n] };
+        let notes = fallback_notes(&track);
+        assert_eq!(notes.len(), 2, "two voiced runs, got {notes:?}");
+        assert!((notes[0].midi - 69.0).abs() < 0.01, "A4 first, got {}", notes[0].midi);
+        assert!((notes[1].midi - 72.0).abs() < 0.01, "C5 second, got {}", notes[1].midi);
+        assert_eq!((notes[0].s, notes[0].e), (3, 23));
+        assert_eq!((notes[1].s, notes[1].e), (28, 48));
+    }
+
+    /// Short pitch bursts defeat the segmentation (each run is under its minimum length) but
+    /// the analysis must still return notes: the dialog must never come up empty on pitched
+    /// audio. 40 ms bursts of A4/C5, 40 ms apart.
+    #[test]
+    fn short_bursts_still_give_notes() {
+        let rate = 44100usize;
+        let mut x = Vec::new();
+        for k in 0..8 {
+            let hz = if k % 2 == 0 { 440.0 } else { 523.25 };
+            x.extend(sine(hz, 0.04));
+            x.extend(vec![0.0f32; (rate as f64 * 0.04) as usize]);
+        }
+        let (track, notes) = analyze(&x, 44100);
+        assert!(!track.f0.iter().all(|&f| f == 0.0), "the tracker hears the bursts");
+        assert_eq!(notes.len(), 8, "one note per burst, got {notes:?}");
+        for (k, n) in notes.iter().enumerate() {
+            let want = if k % 2 == 0 { 69.0 } else { 72.0 };
+            assert!((n.midi - want).abs() < 0.5, "burst {k} is {want}, got {}", n.midi);
+        }
     }
 
     /// The pitch of `y` (Hz) from YIN on a middle frame.
