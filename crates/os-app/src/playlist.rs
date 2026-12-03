@@ -1313,6 +1313,62 @@ pub fn clip_pitch_applies(s: &State, row: usize) -> bool {
     s.project.channels.get(row).map_or(false, |ch| ch.sound.channel_pitch_applies())
 }
 
+/// Whether the channel's audio clips follow the project tempo (v0.13.25, SYNC): a stretch time is fitted AND the
+/// method is a realtime one. That pair IS the SYNC state — no new field is stored in the project, so an old .flp
+/// (no stretch) reads as SYNC off and the state round-trips through event 215 as it is.
+pub fn clip_sync_on(s: &State, row: usize) -> bool {
+    s.project.channels.get(row).map_or(false, |ch| {
+        ch.sound.stretch_time().is_some() && os_model::stretch_mode::realtime(ch.sound.stretch_mode())
+    })
+}
+
+/// Whether the SYNC button can switch on for the channel: there is a stretch time to keep, or a sample whose
+/// natural length gives one.
+pub fn clip_sync_available(s: &State, row: usize) -> bool {
+    let Some(ch) = s.project.channels.get(row) else { return false };
+    ch.sound.stretch_time().is_some() || sample_secs(s, ch) > 0.0
+}
+
+/// The stretch time SYNC fits a plain clip to: the sample's natural length in beats at the current tempo, so at
+/// this tempo the factor is 1 and the clip sounds unchanged — the tempo at toggle time is the reference, coded as
+/// beats, not as a BPM number (spec: DESIGN.md v0.13.25 §1).
+pub fn clip_sync_base_beats(s: &State, row: usize) -> Option<f64> {
+    let ch = s.project.channels.get(row)?;
+    let secs = sample_secs(s, ch);
+    if secs <= 0.0 {
+        return None;
+    }
+    Some(secs * s.project.tick_tempo(s.tempo.max(1.0)) / 60.0)
+}
+
+/// Toggles SYNC for the channel (v0.13.25), one undo step named "Clip sync": on keeps an existing manual stretch
+/// time and flips the method to realtime (or fits the sample's natural length when there is none), off clears the
+/// stretch entirely — the stretch from before SYNC comes back with one undo, since the snapshot holds it.
+/// Returns the new state, or None when there is nothing to sync and no stretch to clear.
+pub fn toggle_clip_sync(s: &mut State, row: usize) -> Option<bool> {
+    if clip_sync_on(s, row) {
+        snapshot_as(s, "Clip sync");
+        if let Some(ch) = s.project.channels.get_mut(row) {
+            ch.sound.stretch = [0; 4];
+        }
+        Some(false)
+    } else if clip_sync_available(s, row) {
+        snapshot_as(s, "Clip sync");
+        let base = clip_sync_base_beats(s, row);
+        if let Some(ch) = s.project.channels.get_mut(row) {
+            if ch.sound.stretch_time().is_none() {
+                if let Some(beats) = base {
+                    ch.sound.set_stretch_time(beats);
+                }
+            }
+            ch.sound.stretch[3] = os_model::stretch_mode::STRETCH as u32;
+        }
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub fn source_name(s: &State, src: ClipSource) -> String {
     match src {
         ClipSource::Pattern(n) => s.project.pattern(n).and_then(|p| p.name.clone()).unwrap_or_else(|| format!("Pattern {n}")),

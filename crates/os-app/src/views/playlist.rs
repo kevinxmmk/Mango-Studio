@@ -1674,14 +1674,18 @@ fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
     };
     let value_w = ui.c.text_width(val_font, &value);
     let pitch_w = ui.c.text_width(name_font, "Pitch");
+    // The SYNC pill (v0.13.25) sits at the right end, after the pitch value: the value and the slider both move
+    // left to make room for it.
+    let sync_font = Font::new(13);
+    let sync_w = (ui.c.text_width(sync_font, "SYNC") + 20.0).max(52.0);
     let mut name_w = ui.c.text_width(name_font, &name).min(140.0);
     let mut track_x = 12.0 + name_w + 10.0 + pitch_w + 10.0;
-    let mut track_w = sw - 12.0 - value_w - track_x;
+    let mut track_w = sw - 12.0 - sync_w - 8.0 - value_w - track_x;
     if track_w < 120.0 {
         // A narrow phone: the name shrinks first, the slider keeps its minimum.
         name_w = (name_w - (120.0 - track_w)).max(0.0);
         track_x = 12.0 + name_w + 10.0 + pitch_w + 10.0;
-        track_w = sw - 12.0 - value_w - track_x;
+        track_w = sw - 12.0 - sync_w - 8.0 - value_w - track_x;
     }
     let lh = ui.c.line_height(name_font);
     ui.c.text_clip(name_font, 12.0, cy - lh / 2.0, name_w, dim(t.text_dim), &name);
@@ -1706,7 +1710,7 @@ fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
     ui.c.fill_circle(thumb_x, cy, 9.0, dim(Color::rgb(0xffffff)));
     ui.c.stroke_circle(thumb_x, cy, 9.0, 1.0, Color::rgb(0x2a3136).with_alpha(140));
     let vlh = ui.c.line_height(val_font);
-    ui.c.text(val_font, sw - 12.0 - value_w, cy - vlh / 2.0, dim(t.text), &value);
+    ui.c.text(val_font, sw - 12.0 - sync_w - 8.0 - value_w, cy - vlh / 2.0, dim(t.text), &value);
     // A finger-tall hit on the track: a tap jumps to that pitch, a drag slides it (`Drag::KnobX`).
     let hit = Rect::new(track.x, panel.y + 6.0, track.w, 44.0);
     let hint = if blocked {
@@ -1715,6 +1719,29 @@ fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
         s.knob_text(id)
     };
     ui.hit(hit, Action::Knob(id), hint);
+    // The SYNC pill (v0.13.25): on, the clip's stretch is realtime and follows the project tempo; off, it plays
+    // plain. It stays bright when the pitch slider is dimmed — tapping it is how a resample-stretched clip gets
+    // its pitch back (the toggle flips the method to realtime).
+    let sync_on = pl::clip_sync_on(s, row);
+    let sync_ok = pl::clip_sync_available(s, row);
+    let pill = Rect::new(sw - 12.0 - sync_w, cy - 18.0, sync_w, 36.0);
+    let face = if sync_on { t.glyph } else { t.s(0x2a3136) };
+    let face = if sync_ok { face } else { face.with_alpha(110) };
+    ui.c.fill_rrect(pill, 8.0, face);
+    ui.c.stroke_rrect(pill, 8.0, 1.0, t.text.with_alpha(90));
+    let sync_text = if sync_on { t.s(0x16191a) } else { t.text_dim };
+    let sync_text = if sync_ok { sync_text } else { sync_text.with_alpha(110) };
+    let slh = ui.c.line_height(sync_font);
+    let stw = ui.c.text_width(sync_font, "SYNC");
+    ui.c.text(sync_font, pill.cx() - stw / 2.0, cy - slh / 2.0, sync_text, "SYNC");
+    let sync_hint = if !sync_ok {
+        "No sample to sync".to_string()
+    } else if sync_on {
+        "Sync on — clip follows the project tempo".to_string()
+    } else {
+        "Sync off — tap to follow the project tempo".to_string()
+    };
+    ui.hit(Rect::new(pill.x, panel.y + 6.0, pill.w, 44.0), Action::ClipSync, sync_hint);
 }
 
 /// The open playlist popup menu and its submenu, and the inline text box (drawn above everything).

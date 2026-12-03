@@ -378,6 +378,8 @@ pub enum Action {
     /// A button of the playlist's tap action bar (FL Studio Mobile style): Copy, Delete,
     /// Snap, Edit, More... — the touch alternative to the long-press clip menu.
     ClipBar(crate::playlist::ClipBarAct),
+    /// The pitch panel's SYNC pill (v0.13.25): toggles tempo-follow for the selected audio clip's channel.
+    ClipSync,
     /// Channel rack title bar (spec: ui/channel-rack.md §7): options ▸, display filter combo, name-width dots,
     /// speaker (play / pause pattern), pattern length box, loop mode, graph editor; per-row loop boxes (§15),
     /// graph editor area and tabs (§14), Advanced fill dialog (§22).
@@ -6547,6 +6549,7 @@ impl App {
                     | Action::PlPickAdd
                     | Action::PlPopup(_)
                     | Action::ClipBar(_)
+                    | Action::ClipSync
                     | Action::RackSpeaker
                     | Action::RackLoop
                     | Action::RackGraph
@@ -7531,6 +7534,21 @@ impl App {
             }
         }
         self.invalidate();
+    }
+
+    /// A tap on the pitch panel's SYNC pill (v0.13.25): toggles tempo-follow for the selected audio clip's
+    /// channel. The panel only exists while one audio clip is picked, so the row comes from the selection, not
+    /// from the action — a stale tap (the clip moved since the panel painted) does nothing.
+    fn clip_sync_toggle(&mut self) {
+        use crate::playlist as pl;
+        let row = (|| {
+            let [i] = self.state.playlist.sel.as_slice() else { return None };
+            let c = pl::clips(&self.state).get(*i)?;
+            pl::audio_clip_row(&self.state, c)
+        })();
+        if let Some(row) = row {
+            pl::toggle_clip_sync(&mut self.state, row);
+        }
     }
 
     /// A tap on one of the playlist's tap-action-bar buttons (FL Studio Mobile's
@@ -9221,6 +9239,9 @@ impl App {
             Action::ClipBar(act) => {
                 self.clip_bar_act(act);
             }
+            Action::ClipSync => {
+                self.clip_sync_toggle();
+            }
             Action::PlPopup(i) => {
                 let Some(p) = self.state.playlist.popup.as_mut() else { return true };
                 let Some(item) = p.items.get(i).cloned() else { return true };
@@ -9335,8 +9356,8 @@ impl App {
         let s = &mut self.state;
         match a {
             Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
-            // The tap action bar: handled in `playlist_act` before this match.
-            Action::ClipBar(_) => {}
+            // The tap action bar and the pitch panel's SYNC pill: handled in `playlist_act` before this match.
+            Action::ClipBar(_) | Action::ClipSync => {}
             Action::PianoTool(t) => {
                 s.piano.tool = t;
                 s.piano.overlay = None;
@@ -20419,6 +20440,158 @@ mod tests {
         frame(&mut app, &mut c, None);
         let hit = app.hits.iter().rev().find(|h| h.action == Action::Knob(crate::knobs::KnobId::ChanPitch(row))).expect("the slider stays, dimmed");
         assert_eq!(hit.hint, "Pitch doesn't move a stretched clip");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The SYNC pill (v0.13.25): the same hold as the pitch slider's, but the
+    /// pill's hit rect and its channel row.
+    fn sync_pill_hold_app(c: &mut Canvas, tag: &str) -> (App, Rect, usize, std::path::PathBuf) {
+        let (app, _r, row, wav) = pitch_slider_hold_app(c, tag);
+        let pill = hit_rect(&app, &Action::ClipSync);
+        (app, pill, row, wav)
+    }
+
+    /// The SYNC pill appears on the same bottom panel as the pitch slider, for
+    /// the one selected audio clip — off at first, with the off hint.
+    #[test]
+    fn sync_pill_shows_for_selected_audio_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (app, pill, row, wav) = sync_pill_hold_app(&mut c, "shows");
+        assert!(pill.y > 1000.0 && pill.bottom() <= 1080.0, "the panel sits at the bottom: {pill:?}");
+        assert!(!pl::clip_sync_on(&app.state, row), "off at first");
+        let hit = app.hits.iter().rev().find(|h| h.action == Action::ClipSync).expect("the pill");
+        assert_eq!(hit.hint, "Sync off — tap to follow the project tempo");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The SYNC pill does not exist for pattern clips: picking one leaves no
+    /// ClipSync hit anywhere.
+    #[test]
+    fn sync_pill_absent_for_pattern_clips() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(!app.hits.iter().any(|h| h.action == Action::ClipSync), "a pattern clip has no sync pill");
+    }
+
+    /// Tapping SYNC fits the sample to its natural length in beats at the
+    /// current tempo (the 4 s test sample at the default tick tempo), realtime
+    /// method, rate 1; doubling the BPM doubles the rate, halving it halves
+    /// the rate — the clip follows the project tempo — and the pitch still
+    /// applies.
+    #[test]
+    fn touch_tap_sync_fits_sample_and_follows_bpm() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "follow");
+        let src = pl::clips(&app.state).last().unwrap().source;
+        assert!((pl::audio_speed(&app.state, src) - 1.0).abs() < 1e-6, "unstretched plays at 1x");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        let sound = app.state.project.channels[row].sound;
+        assert_eq!(sound.stretch_mode(), os_model::stretch_mode::STRETCH, "realtime, pitch-preserving");
+        let expected = 4.0 * app.state.project.tick_tempo(130.0) / 60.0;
+        assert!((sound.stretch_time().unwrap() - expected).abs() < 1e-4, "natural length in beats: {:?} (expected {expected})", sound.stretch_time());
+        assert!((pl::audio_speed(&app.state, src) - 1.0).abs() < 1e-6, "rate 1 at the toggle tempo");
+        assert!(pl::clip_pitch_applies(&app.state, row), "the pitch still moves a synced clip");
+        app.set_tempo(260.0);
+        assert!((pl::audio_speed(&app.state, src) - 2.0).abs() < 1e-6, "double tempo, double rate");
+        app.set_tempo(65.0);
+        assert!((pl::audio_speed(&app.state, src) - 0.5).abs() < 1e-6, "half tempo, half rate");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// One SYNC tap is one undo step, named "Clip sync": Ctrl+Z turns it off
+    /// again and clears the stretch.
+    #[test]
+    fn sync_toggle_is_one_undo_step() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "undo");
+        let before = app.state.history.len();
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        assert_eq!(app.state.history.len(), before + 1, "one tap, one step");
+        assert_eq!(app.state.history.newest_done(), Some("Clip sync"));
+        app.key(&winit::keyboard::Key::Character("z".into()), true, false);
+        assert!(!pl::clip_sync_on(&app.state, row), "undo turns it off");
+        assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "undo clears the stretch");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Tapping SYNC again turns it off: the stretch is cleared and the rate
+    /// is back to 1.
+    #[test]
+    fn touch_tap_sync_twice_clears_the_stretch() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "off");
+        let src = pl::clips(&app.state).last().unwrap().source;
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(!pl::clip_sync_on(&app.state, row), "sync off");
+        assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "stretch cleared");
+        assert!((pl::audio_speed(&app.state, src) - 1.0).abs() < 1e-6, "rate back to 1");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Dragging the stretch handle turns SYNC off: the method becomes
+    /// resample and the pill goes back to off.
+    #[test]
+    fn stretch_handle_drag_turns_sync_off() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "handle");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        let ci = pl::clips(&app.state).len() - 1;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + g.bar_w, hr.cy());
+        assert_eq!(app.state.project.channels[row].sound.stretch_mode(), os_model::stretch_mode::RESAMPLE, "handle forces resample");
+        assert!(!pl::clip_sync_on(&app.state, row), "sync off");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// SYNC on a handle-stretched clip keeps the manual stretch time and only
+    /// flips the method to realtime: the fit stays, the rate at the current
+    /// tempo is unchanged, and the pitch works again.
+    #[test]
+    fn sync_on_keeps_manual_stretch_time() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "keep");
+        let src = pl::clips(&app.state).last().unwrap().source;
+        let ci = pl::clips(&app.state).len() - 1;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + g.bar_w, hr.cy());
+        let stretched = app.state.project.channels[row].sound;
+        assert!(stretched.stretch_time().is_some(), "handle stretched it");
+        assert_eq!(stretched.stretch_mode(), os_model::stretch_mode::RESAMPLE);
+        let rate = pl::audio_speed(&app.state, src);
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        let synced = app.state.project.channels[row].sound;
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        assert_eq!(synced.stretch_time(), stretched.stretch_time(), "the manual fit is kept");
+        assert_eq!(synced.stretch_mode(), os_model::stretch_mode::STRETCH, "only the method flips");
+        assert!((pl::audio_speed(&app.state, src) - rate).abs() < 1e-6, "the rate at this tempo is unchanged");
+        assert!(pl::clip_pitch_applies(&app.state, row), "and the pitch works again");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The pitch slider still moves the pitch while SYNC is on (a realtime
+    /// stretch keeps the pitch independent of the length).
+    #[test]
+    fn pitch_slider_moves_pitch_while_sync_is_on() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "pitch");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        let r = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::ChanPitch(row)));
+        touch_drag(&mut app, &mut c, r.cx(), r.cy(), r.x + 0.625 * r.w, r.cy());
+        assert_eq!(app.state.project.channels[row].pitch_cents, 300, "+3 semitones");
         let _ = std::fs::remove_file(&wav);
     }
 
