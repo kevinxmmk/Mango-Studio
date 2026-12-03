@@ -218,8 +218,9 @@ pub enum Action {
     /// The Arpeggiate dialog's buttons, switches and menus (spec: ui/piano-arpeggiate.md).
     Arp(crate::arpeggiate::Act),
     Pitch(crate::pitch_correct::PCAct),
-    /// The toolbar's Pitcher button (v0.13.26): open the pitch corrector on the selected audio clip.
-    PitchCorrectSelected,
+    /// The toolbar's Pitch button (v0.13.27): show / hide the per-clip pitch panel (the slider lives at the bottom
+    /// of the playlist; the button replaces the Pitcher button, v0.13.26).
+    ToggleClipPitch,
     /// The BPM popup's controls (a tap on the tempo box, v0.13.20).
     TempoPop(crate::tempo_pop::TempoPopAct),
     /// The Flam, Flip and Scale levels dialogs' switches and buttons (spec: as `Win::PianoDlg`).
@@ -380,7 +381,8 @@ pub enum Action {
     /// A button of the playlist's tap action bar (FL Studio Mobile style): Copy, Delete,
     /// Snap, Edit, More... — the touch alternative to the long-press clip menu.
     ClipBar(crate::playlist::ClipBarAct),
-    /// The pitch panel's SYNC pill (v0.13.25): toggles tempo-follow for the selected audio clip's channel.
+    /// The toolbar's SYNC pill (v0.13.27, moved up from the pitch panel; v0.13.25): toggles tempo-follow for the
+    /// selected audio clip's channel.
     ClipSync,
     /// Channel rack title bar (spec: ui/channel-rack.md §7): options ▸, display filter combo, name-width dots,
     /// speaker (play / pause pattern), pattern length box, loop mode, graph editor; per-row loop boxes (§15),
@@ -1097,6 +1099,9 @@ pub struct State {
     /// spec: ui/close-windows.md §2).
     pub no_focus: bool,
     pub show_browser: bool,
+    /// The per-clip pitch panel (v0.13.27): shown by the toolbar's Pitch button, hidden by default — like the
+    /// Browser, there when needed and gone when not. Runtime state; never saved.
+    pub show_clip_pitch: bool,
     /// No window places were kept (a first start): the paints lay the windows out as FL does (`layout::fl_default`) on
     /// the screen they get, again whenever its size changes (the main window maximized after its first paint), until
     /// a window is moved, resized, minimized or maximized.
@@ -1546,6 +1551,7 @@ impl App {
                 z: vec![Win::Playlist, Win::Mixer, Win::ChannelRack],
                 no_focus: false,
                 show_browser: true,
+                show_clip_pitch: false,
                 fl_layout: false,
                 fl_screen: (0.0, 0.0),
                 palette: Default::default(),
@@ -6393,14 +6399,8 @@ impl App {
                             None => self.invalidate(),
                         }
                     }
-                    let had_target = crate::pitch_correct::pitch_target(&self.state).is_some();
                     self.state.playlist.hover_clip = auto;
                     self.state.playlist.hover_handle = handle;
-                    // The toolbar's Pitcher button follows the hovered audio clip (v0.13.26): if the hover flips
-                    // its target, repaint the button too, or it would keep its old greyed-out / lit face.
-                    if had_target != crate::pitch_correct::pitch_target(&self.state).is_some() {
-                        self.damage_band(crate::views::toolbar::PITCHER_RECT);
-                    }
                 }
                 if let (Some(i), Some(h)) = (hit, handle) {
                     hint = Cow::Owned(crate::playlist::handle_hint(&crate::playlist::clips(&self.state)[i], h));
@@ -6415,18 +6415,13 @@ impl App {
                 }
             }
         } else if let Some(i) = self.state.playlist.hover_clip {
-            // The mouse left the playlist: the hovered clip goes, and with it the Pitcher button's target
-            // (v0.13.26) — repaint the button if that flips it.
-            let had_target = crate::pitch_correct::pitch_target(&self.state).is_some();
+            // The mouse left the playlist: the hovered clip goes.
             self.state.playlist.hover_clip = None;
             self.state.playlist.hover_handle = None;
             let r = self.pl_grid.zip(crate::playlist::clips(&self.state).get(i)).map(|(g, c)| crate::playlist::PGeom::new(&self.state, g).clip_rect(c));
             match r {
                 Some(r) => self.damage_rect(r.outset(6.0)),
                 None => self.invalidate(),
-            }
-            if had_target != crate::pitch_correct::pitch_target(&self.state).is_some() {
-                self.damage_band(crate::views::toolbar::PITCHER_RECT);
             }
         }
         let changed = hover != self.hover || hint != self.hint || resize != self.resize_cursor;
@@ -7551,9 +7546,9 @@ impl App {
         self.invalidate();
     }
 
-    /// A tap on the pitch panel's SYNC pill (v0.13.25): toggles tempo-follow for the selected audio clip's
-    /// channel. The panel only exists while one audio clip is picked, so the row comes from the selection, not
-    /// from the action — a stale tap (the clip moved since the panel painted) does nothing.
+    /// A tap on the toolbar's SYNC pill (v0.13.25, moved up from the pitch panel in v0.13.27): toggles tempo-follow for the selected audio clip's
+    /// channel. The pill only acts while one audio clip is picked, so the row comes from the selection, not
+    /// from the action — a stale tap (the clip moved since the pill painted) does nothing.
     fn clip_sync_toggle(&mut self) {
         use crate::playlist as pl;
         let row = (|| {
@@ -9371,7 +9366,7 @@ impl App {
         let s = &mut self.state;
         match a {
             Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
-            // The tap action bar and the pitch panel's SYNC pill: handled in `playlist_act` before this match.
+            // The tap action bar and the toolbar's SYNC pill: handled in `playlist_act` before this match.
             Action::ClipBar(_) | Action::ClipSync => {}
             Action::PianoTool(t) => {
                 s.piano.tool = t;
@@ -9405,14 +9400,22 @@ impl App {
             Action::Strum(a) => self.strum_act(a),
             Action::Arp(a) => self.arp_act(a),
             Action::Pitch(a) => self.pitch_act(a),
-            Action::PitchCorrectSelected => {
-                // The toolbar's Pitcher button (v0.13.26): the same path as tap clip > Edit on an audio clip. The
-                // button is off without a target, so the message below is only a safety net for a stale hit.
-                let target = crate::pitch_correct::pitch_target(&self.state);
-                self.state.message = Some(match target {
-                    Some(i) => crate::playlist::run(self, crate::playlist::Cmd::PitchCorrect(i)).unwrap_or_default(),
-                    None => "Pitch corrector: select an audio clip first".into(),
-                });
+            Action::ToggleClipPitch => {
+                // The toolbar's Pitch button (v0.13.27): show / hide the per-clip pitch panel, like the Browser —
+                // there when needed, gone when not. The button is off without a selected audio clip, so the message
+                // below is only a safety net for a stale hit.
+                let has_clip = match self.state.playlist.sel.as_slice() {
+                    [i] => crate::playlist::clips(&self.state)
+                        .get(*i)
+                        .map_or(false, |c| crate::playlist::audio_clip_row(&self.state, c).is_some()),
+                    _ => false,
+                };
+                if has_clip {
+                    self.state.show_clip_pitch = !self.state.show_clip_pitch;
+                    self.invalidate();
+                } else {
+                    self.state.message = Some("Pitch: select an audio clip first".into());
+                }
             }
             Action::PianoDlg(a) => self.piano_dlg_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
@@ -14799,11 +14802,8 @@ mod tests {
         let check = |app: &mut App, a: &mut Canvas, b: &mut Canvas, what: &str| {
             let d = app.take_damage();
             let Some(Some(rects)) = &d else { panic!("{what}: repaints regions, not the frame") };
-            // The hint panel follows the hovered thing, and the toolbar's Pitcher button follows the hovered audio
-            // clip (v0.13.26); everything else stays inside the playlist.
-            let inside = rects.iter().filter(|r| {
-                r.intersect(&HINT_RECT) != **r && r.intersect(&crate::views::toolbar::PITCHER_RECT) != **r
-            });
+            // The hint panel follows the hovered thing; everything else stays inside the playlist.
+            let inside = rects.iter().filter(|r| r.intersect(&HINT_RECT) != **r);
             let bound = inside.fold(Rect::default(), |u, r| if u.is_empty() { *r } else { u.union(r) });
             assert!(bound.intersect(&pl) == bound, "{what}: only the playlist is repainted ({bound:?})");
             frame_damage(app, a, d);
@@ -20348,29 +20348,38 @@ mod tests {
     }
 
     /// The clip pitch panel (v0.13.24): tap an audio clip, then the slider's
-    /// hit rect and its channel row. The panel only exists while the clip is
-    /// picked, so the hit lookup is the panel's own visibility check.
+    /// hit rect and its channel row. The panel is hidden by default (v0.13.27),
+    /// so the toolbar's Pitch button opens it first; the panel only exists
+    /// while the clip is picked, so the hit lookup is the panel's own
+    /// visibility check.
     fn pitch_slider_hold_app(c: &mut Canvas, tag: &str) -> (App, Rect, usize, std::path::PathBuf) {
         let (mut app, on_clip, wav) = stretch_hold_app(c, tag);
         let row = app.state.project.channels.len() - 1;
         touch_tap(&mut app, c, on_clip.0, on_clip.1);
         app.state.playlist.last_clip = None;
+        let toggle = hit_rect(&app, &Action::ToggleClipPitch);
+        touch_tap(&mut app, c, toggle.cx(), toggle.cy());
         let r = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::ChanPitch(row)));
         (app, r, row, wav)
     }
 
-    /// The pitch panel appears when one audio clip is picked: it sits at the
-    /// bottom of the screen, the clip takes the pitch, and it starts at 0.
-    /// (`add_audio_clip` already selects the new clip, so the panel is there
-    /// right after the add; the tap below re-picks it the finger's way.)
+    /// The pitch panel is hidden by default (v0.13.27): picking an audio clip
+    /// leaves no slider hit until the toolbar's Pitch button opens it; then
+    /// it sits at the bottom of the screen, the clip takes the pitch, and it
+    /// starts at 0. (`add_audio_clip` already selects the new clip, so the
+    /// tap below re-picks it the finger's way.)
     #[test]
-    fn pitch_panel_shows_for_selected_audio_clip() {
+    fn pitch_panel_hidden_until_pitch_button_opens_it() {
         use crate::playlist as pl;
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "shows");
         let row = app.state.project.channels.len() - 1;
-        assert!(app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "the added clip is picked, so the panel is up");
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "hidden by default, even with the clip picked");
         touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "still hidden after the pick");
+        let toggle = hit_rect(&app, &Action::ToggleClipPitch);
+        touch_tap(&mut app, &mut c, toggle.cx(), toggle.cy());
+        assert!(app.state.show_clip_pitch, "the button opened it");
         let r = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::ChanPitch(row)));
         assert!(r.y > 1000.0 && r.bottom() <= 1080.0, "the panel sits at the bottom: {r:?}");
         assert!(pl::clip_pitch_applies(&app.state, row), "a plain clip takes the pitch");
@@ -20459,6 +20468,9 @@ mod tests {
         assert!(pl::clip_pitch_applies(&app.state, row), "a plain clip takes the pitch");
         touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
         app.state.playlist.last_clip = None;
+        // The panel is hidden by default (v0.13.27): open it before stretching.
+        let toggle = hit_rect(&app, &Action::ToggleClipPitch);
+        touch_tap(&mut app, &mut c, toggle.cx(), toggle.cy());
         let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
         let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
         touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + g.bar_w, hr.cy());
@@ -20478,14 +20490,16 @@ mod tests {
         (app, pill, row, wav)
     }
 
-    /// The SYNC pill appears on the same bottom panel as the pitch slider, for
-    /// the one selected audio clip — off at first, with the off hint.
+    /// The SYNC pill sits in the toolbar (v0.13.27), next to the Pitch toggle
+    /// — off at first, with the off hint. The panel no longer holds it.
     #[test]
-    fn sync_pill_shows_for_selected_audio_clip() {
+    fn sync_pill_shows_in_toolbar_for_selected_audio_clip() {
         use crate::playlist as pl;
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let (app, pill, row, wav) = sync_pill_hold_app(&mut c, "shows");
-        assert!(pill.y > 1000.0 && pill.bottom() <= 1080.0, "the panel sits at the bottom: {pill:?}");
+        let toggle = hit_rect(&app, &Action::ToggleClipPitch);
+        assert_eq!((pill.x, pill.y), (toggle.right() + 8.0, toggle.y), "right after the Pitch button: {pill:?}");
+        assert_eq!(pill.w, 52.0, "the panel's pill width");
         assert!(!pl::clip_sync_on(&app.state, row), "off at first");
         let hit = app.hits.iter().rev().find(|h| h.action == Action::ClipSync).expect("the pill");
         assert_eq!(hit.hint, "Sync off — tap to follow the project tempo");
@@ -24685,71 +24699,81 @@ mod tests {
         assert!(crate::plugin_menu::is_open(&app.state) && app.state.show_browser == shown);
     }
 
-    /// The toolbar's Pitcher button (v0.13.26): a small button right after the Touch controller in the Tools panel,
-    /// opening the pitch corrector on the selected audio clip; off (greyed out, no hit) without one.
+    /// The toolbar's Pitch button (v0.13.27): a small toggle right after the Touch controller in the Tools panel,
+    /// showing / hiding the per-clip pitch panel; off (greyed out, no hit) without an audio clip selected. The
+    /// SYNC pill sits right after it. The Pitcher button (v0.13.26) is gone.
     #[test]
-    fn toolbar_pitcher_button_after_touch() {
+    fn toolbar_pitch_toggle_button_after_touch() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.project = test_project();
         frame(&mut app, &mut c, None);
         let touch = hit_rect(&app, &Action::ToggleWin(Win::Touch));
-        // No audio clip selected: the button is off — a Placeholder hit in the next slot, no PitchCorrectSelected hit.
+        // No audio clip selected: the button is off — a Placeholder hit in the next slot, no ToggleClipPitch hit.
         let off = app
             .hits
             .iter()
             .rev()
-            .find(|h| h.action == Action::Placeholder("Pitch corrector: select an audio clip first"))
+            .find(|h| h.action == Action::Placeholder("Pitch: select an audio clip first"))
             .map(|h| h.rect)
-            .expect("the off Pitcher");
+            .expect("the off Pitch button");
         assert_eq!((off.x, off.y), (touch.x + 33.0, touch.y));
-        assert!(!app.hits.iter().any(|h| h.action == Action::PitchCorrectSelected));
-        // The Tools panel grew by one 33 px button (v0.13.26); its first button still ends at 1168.
-        assert_eq!(crate::toolbar::Panel::Tools.home(), (1, 1136.0, 1303.0));
-        assert_eq!(crate::toolbar::Panel::Tools.width(), 167.0);
+        assert!(!app.hits.iter().any(|h| h.action == Action::ToggleClipPitch));
+        // The SYNC pill is off too, right after the Pitch button.
+        let sync_off = app
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.action == Action::Placeholder("Sync: select an audio clip first"))
+            .map(|h| h.rect)
+            .expect("the off SYNC pill");
+        assert_eq!((sync_off.x, sync_off.y), (off.right() + 8.0, off.y));
+        assert_eq!(sync_off.w, 52.0);
+        assert!(!app.hits.iter().any(|h| h.action == Action::ClipSync));
+        // The Tools panel grew by the SYNC pill (v0.13.27); its first button still ends at 1168.
+        assert_eq!(crate::toolbar::Panel::Tools.home(), (1, 1136.0, 1360.0));
+        assert_eq!(crate::toolbar::Panel::Tools.width(), 224.0);
         assert_eq!(crate::toolbar::Panel::Tools.first_end(), 1168.0);
+        // And the Pitcher is gone for good: no trace of it in the hits or the actions.
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::Placeholder("Pitch corrector: select an audio clip first"))));
     }
 
-    /// Tapping the Pitcher button with an audio clip selected opens the pitch corrector on it.
+    /// Tapping the Pitch button with an audio clip selected opens the pitch panel; tapping it again hides it.
     #[test]
-    fn toolbar_pitcher_opens_dialog_on_selected_audio_clip() {
-        let path = std::env::temp_dir().join(format!("os_pitcher_{}.wav", std::process::id()));
+    fn toolbar_pitch_toggle_shows_and_hides_panel() {
+        let path = std::env::temp_dir().join(format!("os_pitch_toggle_{}.wav", std::process::id()));
         write_sine_wav(&path, 440.0, 1.0);
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.project = test_project();
-        let clip = crate::playlist::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
+        let _clip = crate::playlist::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
         frame(&mut app, &mut c, None);
+        assert!(!app.state.show_clip_pitch, "hidden by default");
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))));
         let touch = hit_rect(&app, &Action::ToggleWin(Win::Touch));
-        let r = hit_rect(&app, &Action::PitchCorrectSelected);
+        let r = hit_rect(&app, &Action::ToggleClipPitch);
         assert_eq!((r.x, r.y), (touch.x + 33.0, touch.y), "right after Touch");
         click(&mut app, &mut c, r);
-        assert!(app.state.shown(Win::Pitch), "the dialog opened");
-        assert!(app.state.message.as_deref().unwrap_or("").contains("Analysing"), "{:?}", app.state.message);
-        assert_eq!(app.state.pitch_correct.clip, clip, "the selected clip");
-        for _ in 0..300 {
-            app.tick();
-            if app.state.pitch_correct_job.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.state.pitch_correct_job.is_none(), "the analysis finished");
+        assert!(app.state.show_clip_pitch, "the button opened it");
+        assert!(app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "the slider is up");
+        click(&mut app, &mut c, r);
+        assert!(!app.state.show_clip_pitch, "the button hid it again");
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "the slider is gone");
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Tapping Pitcher with no audio clip selected leaves the dialog closed: the button is off, and the action
-    /// itself is only a safety net that says so.
+    /// Tapping the Pitch button with no audio clip selected leaves the panel closed: the button is off, and the
+    /// action itself is only a safety net that says so.
     #[test]
-    fn toolbar_pitcher_without_clip_does_nothing() {
+    fn toolbar_pitch_toggle_without_clip_does_nothing() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.project = test_project();
         frame(&mut app, &mut c, None);
         app.state.message = None;
-        app.act(Action::PitchCorrectSelected);
-        assert!(!app.state.shown(Win::Pitch), "no dialog without a clip");
-        assert_eq!(app.state.message.as_deref(), Some("Pitch corrector: select an audio clip first"));
+        app.act(Action::ToggleClipPitch);
+        assert!(!app.state.show_clip_pitch, "no panel without a clip");
+        assert_eq!(app.state.message.as_deref(), Some("Pitch: select an audio clip first"));
     }
 
     /// The time display's right-click menu (spec: ui/time-display.md §1, §3): every mode and middle unit works, one

@@ -136,11 +136,6 @@ fn btn(x: f32, y: f32) -> Rect {
     Rect::new(x, y, 30.0, 33.0)
 }
 
-/// The Pitcher button's rect in the toolbar band's home px (v0.13.26): wins[9], right after the Touch controller —
-/// the same rect `window_buttons` draws it at (`btn(973.0 + 33.0 * 9, 45.0)`). Damage this when its on/off state
-/// flips, so a hover or selection change repaints the button.
-pub(crate) const PITCHER_RECT: Rect = Rect::new(973.0 + 33.0 * 9.0, 45.0, 30.0, 33.0);
-
 /// What a panel paints with: where it is, where the row's room ends (`room`, band px) and whether it is a palette
 /// tile's picture (`preview`: nothing it paints may change the state, such as the tempo digits' places).
 struct Ctx<'a> {
@@ -293,7 +288,7 @@ fn panel(ui: &mut Ui, c: &Ctx, p: Panel) -> bool {
         Panel::Snap => snap(ui, c),
         Panel::Pattern => pattern(ui, c),
         Panel::Windows => return window_buttons(ui, c, 0..5),
-        Panel::Tools => return window_buttons(ui, c, 5..10),
+        Panel::Tools => return tools(ui, c),
         Panel::Space | Panel::Flex => {}
     }
     true
@@ -909,8 +904,8 @@ fn pattern(ui: &mut Ui, c: &Ctx) {
 }
 
 /// Window buttons `which` of the row of ten (spec: ui/toolbar-buttons.md §2; right clicks in `App::toolbar_right`):
-/// the window buttons are the first five, the pickers and tools the rest — the last, Pitcher, opens the pitch
-/// corrector on the selected audio clip.
+/// the window buttons are the first five, the pickers and tools the rest — the last, Pitch, shows or hides the
+/// per-clip pitch panel (v0.13.27; it replaced the Pitcher button, v0.13.26).
 fn window_buttons(ui: &mut Ui, c: &Ctx, which: Range<usize>) -> bool {
     let a = c.a;
     let wins = [
@@ -923,7 +918,7 @@ fn window_buttons(ui: &mut Ui, c: &Ctx, which: Range<usize>) -> bool {
         (Icon::Plug, Action::PickerOpen, "Plugin picker (F8)"),
         (Icon::Kick, Action::ToggleWin(Win::Tapper), "Tempo tapper (Ctrl+F5)"),
         (Icon::Touch, Action::ToggleWin(Win::Touch), "Touch controller (Alt+F7)"),
-        (Icon::Pitch, Action::PitchCorrectSelected, "Pitch corrector"),
+        (Icon::Pitch, Action::ToggleClipPitch, "Pitch: show / hide the pitch slider"),
         // FL's store button is hidden: its stand-in, a repository of free and open-source plugins (spec:
         // ui/main-window.md §3), had the plugin picker's icon. It is to come back with a shop icon.
     ];
@@ -932,18 +927,82 @@ fn window_buttons(ui: &mut Ui, c: &Ctx, which: Range<usize>) -> bool {
         if r.right() > c.fit {
             return false;
         }
-        if matches!(action, Action::PitchCorrectSelected) && crate::pitch_correct::pitch_target(c.s).is_none() {
-            // No audio clip to correct: greyed out and never acts, like the piano roll's unavailable buttons.
-            ui.off(r, "Pitch corrector: select an audio clip first");
+        if matches!(action, Action::ToggleClipPitch) && clip_pitch_row(c.s).is_none() {
+            // No audio clip to pitch: greyed out and never acts, like the piano roll's unavailable buttons.
+            ui.off(r, "Pitch: select an audio clip first");
             icons::draw(ui.c, icon, Rect::new(r.x + 5.0, r.y + 6.5, 20.0, 20.0), ui.t.text_faint);
             continue;
         }
+        let on = matches!(action, Action::ToggleClipPitch) && c.s.show_clip_pitch;
         let hov = ui.hit(r, action.clone(), hint) || ui.down(r, &action);
-        let ink = super::tool_face(ui, r, if hov { super::Look::Hot } else { super::Look::Off });
+        let look = if hov {
+            super::Look::Hot
+        } else if on {
+            super::Look::On
+        } else {
+            super::Look::Off
+        };
+        let ink = super::tool_face(ui, r, look);
         icons::draw(ui.c, icon, Rect::new(r.x + 5.0, r.y + 6.5, 20.0, 20.0), ink);
     }
     // FL's news panel (x 1304..1470, with its separator) is left out: it suggested an online service Lemon Studio
     // does not have. A tips panel may take its place (spec: ui/main-window.md §3).
+    true
+}
+
+/// The one selected audio clip's channel row (v0.13.27): exactly one selected clip, an audio one, with a sampler
+/// channel row — the same rule the pitch panel uses. No hover fallback: hover must not flip the toolbar buttons
+/// (that is what forced the damage hack the Pitcher button needed, v0.13.26). Selection changes invalidate the
+/// whole frame, so the buttons follow them without any damage of their own.
+fn clip_pitch_row(s: &State) -> Option<usize> {
+    let [i] = s.playlist.sel.as_slice() else { return None };
+    let c = crate::playlist::clips(s).get(*i)?;
+    if crate::playlist::source_kind(s, c.source) != crate::playlist::PickKind::Audio {
+        return None;
+    }
+    crate::playlist::audio_clip_row(s, c)
+}
+
+/// The Tools panel (v0.13.27): the window buttons 5..9, then the SYNC pill — the pitch panel's SYNC moved up
+/// from the bottom strip, next to the Pitch button. The pill is the rightmost content, so in a narrow band it is
+/// the first to go, like the buttons before it.
+fn tools(ui: &mut Ui, c: &Ctx) -> bool {
+    if !window_buttons(ui, c, 5..10) {
+        return false;
+    }
+    let (t, a, s) = (ui.t, c.a, c.s);
+    // The pill sits after the Pitch button (wins[9] ends at 1300) with the usual 8 px gap; its width is the
+    // panel's own formula, so it never clips its label.
+    let sync_font = Font::new(13);
+    let pill_w = (ui.c.text_width(sync_font, "SYNC") + 20.0).max(52.0);
+    let pill = a.r(Rect::new(1308.0, 45.0, pill_w, 33.0));
+    if pill.right() > c.fit {
+        return false;
+    }
+    let row = clip_pitch_row(s);
+    let sync_on = row.map_or(false, |row| crate::playlist::clip_sync_on(s, row));
+    let sync_ok = row.map_or(false, |row| crate::playlist::clip_sync_available(s, row));
+    let face = if sync_on { t.glyph } else { t.s(0x2a3136) };
+    let face = if sync_ok { face } else { face.with_alpha(110) };
+    ui.c.fill_rrect(pill, 8.0, face);
+    ui.c.stroke_rrect(pill, 8.0, 1.0, t.text.with_alpha(90));
+    let sync_text = if sync_on { t.s(0x16191a) } else { t.text_dim };
+    let sync_text = if sync_ok { sync_text } else { sync_text.with_alpha(110) };
+    let slh = ui.c.line_height(sync_font);
+    let stw = ui.c.text_width(sync_font, "SYNC");
+    ui.c.text(sync_font, pill.cx() - stw / 2.0, pill.cy() - slh / 2.0, sync_text, "SYNC");
+    if row.is_none() {
+        ui.off(pill, "Sync: select an audio clip first");
+        return true;
+    }
+    let sync_hint = if !sync_ok {
+        "No sample to sync".to_string()
+    } else if sync_on {
+        "Sync on — clip follows the project tempo".to_string()
+    } else {
+        "Sync off — tap to follow the project tempo".to_string()
+    };
+    ui.hit(pill, Action::ClipSync, sync_hint);
     true
 }
 

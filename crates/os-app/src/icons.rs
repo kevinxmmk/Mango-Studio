@@ -48,7 +48,8 @@ pub enum Icon {
     Plug,
     Kick,
     Touch,
-    /// A note with a rising pitch curve (the toolbar's Pitcher button, v0.13.26).
+    /// A note with a rising pitch curve (the toolbar's Pitch button, v0.13.27 — show / hide the per-clip pitch
+    /// panel; the glyph was the Pitcher button's, v0.13.26).
     Pitch,
     ArrowRight,
     ArrowLeft,
@@ -84,7 +85,7 @@ pub enum Icon {
 /// Studio's own, in Tabler's style: 24-unit grid, outline, absolute M/L/C/Z only.
 const KICK: TablerIcon = TablerIcon { filled: false, d: "M 13.5 10.5 C 13.5 14.366 12.381 17.5 11 17.5 C 9.619 17.5 8.5 14.366 8.5 10.5 C 8.5 6.634 9.619 3.5 11 3.5 C 12.381 3.5 13.5 6.634 13.5 10.5 Z M 11 3.5 L 19 3.5 M 11 17.5 L 19 17.5 M 19 3.5 C 20.381 3.5 21.5 6.634 21.5 10.5 C 21.5 14.366 20.381 17.5 19 17.5 M 3 21 L 8 19.5 M 4.8 20.5 L 6.4 12.6 M 8.3 10.8 C 8.3 11.628 7.628 12.3 6.8 12.3 C 5.972 12.3 5.3 11.628 5.3 10.8 C 5.3 9.972 5.972 9.3 6.8 9.3 C 7.628 9.3 8.3 9.972 8.3 10.8 Z M 12 17.3 L 11 21 M 18 17.3 L 19 21" };
 
-/// A note with a rising pitch curve (the toolbar's Pitcher button, v0.13.26). Lemon Studio's own, in Tabler's
+/// A note with a rising pitch curve (the toolbar's Pitch button, v0.13.27). Lemon Studio's own, in Tabler's
 /// style: 24-unit grid, outline, absolute M/L/C/Z only.
 const PITCH: TablerIcon = TablerIcon { filled: false, d: "M 8 17 C 8 18.657 6.657 20 5 20 C 3.343 20 2 18.657 2 17 C 2 15.343 3.343 14 5 14 C 6.657 14 8 15.343 8 17 Z M 8 17 L 8 4 M 8 4 C 10 4 11 5.5 11 7 M 12.5 17 L 15.5 13 L 18 14.5 L 21.5 9.5" };
 
