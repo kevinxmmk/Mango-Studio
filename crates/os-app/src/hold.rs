@@ -377,6 +377,87 @@ mod tests {
         assert!(ns.contains(&Note { position: a.position + unit, ..a }), "moved in time only: {ns:?}");
     }
 
+    // v0.13.28: the resize handle, as FL Studio Mobile draws it.
+    /// A selected note shows a pill on its right end: pressing the pill resizes
+    /// the note — and every other selected note — while the note's body still
+    /// moves it. One drag is one undo step.
+    #[test]
+    fn note_resize_handle_resizes_the_selection() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        press(&mut app, x, y);
+        app.mouse_up();
+        let (x2, y2) = grid_point(&app, 6, k + 2);
+        press(&mut app, x2, y2);
+        app.mouse_up();
+        let before = notes(&app);
+        assert_eq!(before.len(), 2);
+        let ch = piano::channel(&app.state).unwrap();
+        app.state.piano.select(app.state.pattern, ch, vec![0, 1]);
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let unit = crate::piano_snap::unit(&app.state).expect("a snap");
+        let steps = app.state.history.len();
+        let pill = piano::note_resize_pill(&g, &before[0]).expect("a pill");
+        press(&mut app, pill.cx(), pill.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteResize { .. })), "the pill resizes");
+        app.mouse_move(pill.cx() + 2.0 * unit as f32 * g.ppt, pill.cy());
+        app.mouse_up();
+        let after = notes(&app);
+        assert_eq!(after[0].length, before[0].length + 2 * unit, "lengthened by two steps");
+        assert_eq!(after[1].length, before[1].length + 2 * unit, "the whole selection follows");
+        assert_eq!(after[0].position, before[0].position, "a resize does not move");
+        assert_eq!(after[0].key, before[0].key);
+        assert_eq!(app.state.history.len(), steps + 1, "one drag, one undo step");
+        undo(&mut app);
+        assert_eq!(notes(&app), before, "one undo takes it back");
+    }
+
+    // v0.13.28: the handle is only drawn for selected notes.
+    /// Pressing a note's body still moves it, and the old invisible end zone
+    /// still resizes a note that has no handle (unselected).
+    #[test]
+    fn note_body_still_moves_and_old_end_zone_still_resizes() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        press(&mut app, x, y);
+        app.mouse_up();
+        let a = notes(&app)[0];
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let unit = crate::piano_snap::unit(&app.state).expect("a snap");
+        // The body moves the note up a row, keeping its time and length.
+        let nr = g.note_rect(&a).unwrap();
+        press(&mut app, nr.cx(), nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteMove { .. })), "the body moves");
+        app.mouse_move(nr.cx(), nr.cy() - g.row);
+        app.mouse_up();
+        let b = notes(&app)[0];
+        assert_eq!((b.key, b.position, b.length), (a.key + 1, a.position, a.length));
+        // The old end zone (2 px in) still resizes an unselected note.
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let nr = g.note_rect(&b).unwrap();
+        press(&mut app, nr.right() - 2.0, nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteResize { .. })), "the old end zone resizes");
+        app.mouse_move(nr.right() - 2.0 + unit as f32 * g.ppt, nr.cy());
+        app.mouse_up();
+        let d = notes(&app)[0];
+        assert_eq!((d.position, d.length), (b.position, b.length + unit));
+        // 12 px in from the end is past both the old zone and the handle zone:
+        // that press moves the note instead.
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let nr = g.note_rect(&d).unwrap();
+        press(&mut app, nr.right() - 12.0, nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteMove { .. })), "inside the body moves");
+        app.mouse_up();
+    }
+
     // spec: ui/settings-choices.md "Input: Click-and-hold and both mouse buttons (2026-10-16)"
     /// A move of more than a few pixels before 0.75 s is an ordinary drag: the hold ends, nothing is copied and the
     /// new note keeps its type.

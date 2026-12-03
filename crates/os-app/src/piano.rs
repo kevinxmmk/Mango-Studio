@@ -410,6 +410,36 @@ impl Geom {
     }
 }
 
+/// The resize handle of a piano-roll note (v0.13.28): the pill at the note's
+/// right end, as FL Studio Mobile draws it — a light pill on a selected note's
+/// end with a ↔ badge under it. The pill is centred on the note's right edge,
+/// half in and half out of the note, so it reads as a handle, not note body.
+pub const NOTE_RESIZE_PILL_W: f32 = 10.0;
+
+/// The finger zone around a resize handle: 5 logical px each side, so the grab
+/// is ~20 logical px wide — ~55 physical px on a ~2.75x phone screen, well
+/// past the 24 physical px a finger needs (cf. `TOUCH_SLOP_PX`).
+pub const NOTE_RESIZE_HIT_OUTSET: f32 = 5.0;
+
+pub fn note_resize_pill(g: &Geom, n: &Note) -> Option<Rect> {
+    let nr = g.note_rect(n)?;
+    let h = (nr.h - 4.0).clamp(8.0, 16.0);
+    Some(Rect::new(nr.right() - NOTE_RESIZE_PILL_W / 2.0, nr.cy() - h / 2.0, NOTE_RESIZE_PILL_W, h))
+}
+
+/// The ↔ badge under a resize pill.
+pub fn note_resize_badge(pill: &Rect) -> Rect {
+    Rect::new(pill.cx() - 8.0, pill.bottom() + 2.0, 16.0, 10.0)
+}
+
+/// The press zone of a note's resize handle: the pill and its badge, fattened
+/// for a finger. A press here starts a NoteResize drag.
+pub fn note_resize_hit(g: &Geom, n: &Note) -> Option<Rect> {
+    let pill = note_resize_pill(g, n)?;
+    let badge = note_resize_badge(&pill);
+    Some(pill.outset(NOTE_RESIZE_HIT_OUTSET).union(&badge.outset(3.0)))
+}
+
 /// Where the current pattern plays in the song: each clip of it that sounds (not muted, on a track that is on), as
 /// (song tick of the clip's start, pattern tick there, length), in song order. A clip that plays its whole pattern
 /// (no window) lasts the pattern's length.
@@ -1254,6 +1284,31 @@ mod tests {
         }
         assert_eq!(crate::piano_snap::place(&a.state, &g, g.tick_at(g.x_of(100.0)), false), 96);
         assert_eq!(key_name_check(60), "C5");
+    }
+
+    /// The resize handle (v0.13.28): the pill sits on the note's right edge,
+    /// and its finger zone covers the pill and the ↔ badge under it, at least
+    /// 20 logical px wide — ~55 physical px on a ~2.75x phone screen.
+    #[test]
+    fn note_resize_handle_geometry() {
+        let mut a = app();
+        let s = &mut a.state;
+        let i = add_note(s, 4, 0, 60);
+        pattern_mut(s).notes[i].length = 96;
+        let n = notes(s)[i];
+        let g = Geom::new(&a.state, Rect::new(282.0, 147.0, 1600.0, 700.0));
+        let nr = g.note_rect(&n).expect("a rect");
+        let pill = note_resize_pill(&g, &n).expect("a pill");
+        assert_eq!(pill.cx(), nr.right(), "centred on the note's right edge");
+        assert_eq!(pill.cy(), nr.cy(), "centred on the note's row");
+        assert!((8.0..=16.0).contains(&pill.h), "pill height clamped");
+        let badge = note_resize_badge(&pill);
+        assert_eq!(badge.cy(), pill.bottom() + 7.0, "under the pill");
+        let hit = note_resize_hit(&g, &n).expect("a hit zone");
+        assert!(hit.w >= 20.0, "fat enough for a finger: {}", hit.w);
+        assert!(hit.contains(pill.cx(), pill.cy()), "the pill is grabbed");
+        assert!(hit.contains(badge.cx(), badge.cy()), "the badge is grabbed too");
+        assert!(!hit.contains(nr.x + 2.0, nr.cy()), "the note's body is not");
     }
 
     /// A new project's empty channels play the built-in tone, and the pattern ends on the bar.

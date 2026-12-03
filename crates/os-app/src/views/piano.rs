@@ -281,6 +281,43 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
             }
         }
     }
+    // Resize handles (v0.13.28): a pill on the right end of each selected note,
+    // with a ↔ badge under it, as FL Studio Mobile draws them. The pill is the
+    // fat finger target for resizing; the note's body still moves it. Painted
+    // after the notes, so a handle is never covered by a neighbouring note.
+    if matches!(s.piano.tool, Tool::Draw | Tool::Paint | Tool::Select) {
+        let pill_fill = t.s(0xd5dade);
+        let pill_rim = t.s(0x9aa0a6);
+        let arrow = t.s(0x3a3d40);
+        for (i, n) in notes.iter().enumerate().filter(|(_, n)| Some(n.channel) == ch) {
+            if !sel.contains(&i) {
+                continue;
+            }
+            let Some(pill) = piano::note_resize_pill(&g, n) else { continue };
+            if pill.intersect(&l.grid).is_empty() {
+                continue;
+            }
+            let badge = piano::note_resize_badge(&pill);
+            let rad = pill.w / 2.0;
+            ui.c.fill_rrect(pill, rad, pill_fill);
+            ui.c.stroke_rrect(pill.inset(0.5), rad, 1.0, pill_rim);
+            // The ↔ badge: a small rounded box with a double-headed arrow,
+            // drawn, not text, so no glyph is needed.
+            ui.c.fill_rrect(badge, 3.0, pill_fill);
+            ui.c.stroke_rrect(badge.inset(0.5), 3.0, 1.0, pill_rim);
+            let cy = badge.cy();
+            let (x0, x1) = (badge.x + 3.0, badge.right() - 3.0);
+            ui.c.fill_rect(Rect::new(x0, cy - 0.75, x1 - x0, 1.5), arrow);
+            ui.c.fill_polygon(&[(x0, cy), (x0 + 3.0, cy - 2.5), (x0 + 3.0, cy + 2.5)], arrow);
+            ui.c.fill_polygon(&[(x1, cy), (x1 - 3.0, cy - 2.5), (x1 - 3.0, cy + 2.5)], arrow);
+            if let Some(hit) = piano::note_resize_hit(&g, n) {
+                let vis = hit.intersect(&l.grid);
+                if !vis.is_empty() {
+                    ui.hit(vis, Action::PianoNoteHandle(i), "Drag to resize the note");
+                }
+            }
+        }
+    }
     // Notes still held while recording, growing to the playhead (spec: ui/recording.md §2 "Shown while held").
     for n in crate::record::held_notes(s, f.tick).iter().filter(|n| f.playing && Some(n.channel) == ch) {
         let Some(nr) = g.note_rect(n) else { continue };

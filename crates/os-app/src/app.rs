@@ -319,6 +319,9 @@ pub enum Action {
     /// Piano roll: empty grid, a note (index into the pattern's notes), keyboard, velocity panel.
     PianoGrid,
     PianoNote(usize),
+    /// A piano-roll note's resize handle (v0.13.28): the pill at a selected
+    /// note's right end. Pressing it resizes the note, as its end does.
+    PianoNoteHandle(usize),
     /// A ghost note of another channel (spec: ui/piano-roll.md §5): the right click switches to its channel; any
     /// other press acts as on the grid.
     PianoGhostNote(u16),
@@ -649,6 +652,7 @@ fn hover_is_visible(a: &Action) -> bool {
             | Action::Swallow
             | Action::PianoGrid
             | Action::PianoNote(_)
+            | Action::PianoNoteHandle(_)
             | Action::PianoGhostNote(_)
             | Action::PianoKeys
             | Action::PianoVelocity
@@ -6363,9 +6367,10 @@ impl App {
         if let (Some(Action::Mix(crate::mixer::MHit::EqGraph)), Some(g)) = (&hover, rect) {
             hint = Cow::Owned(crate::mixer::eq_graph_hint(&self.state, g, x));
         }
-        let resize = matches!(hover, Some(Action::PianoNote(_)))
-            && matches!(self.state.piano.tool, Tool::Draw | Tool::Paint | Tool::Select)
-            && rect.is_some_and(|r| x >= r.right() - resize_zone(r.w));
+        let resize = matches!(self.state.piano.tool, Tool::Draw | Tool::Paint | Tool::Select)
+            && (matches!(hover, Some(Action::PianoNoteHandle(_)))
+                || matches!(hover, Some(Action::PianoNote(_)))
+                    && rect.is_some_and(|r| x >= r.right() - resize_zone(r.w)));
         // Playlist: the clip under the mouse (automation clips show their points) and the resize cursor on clip edges.
         let mut resize = resize;
         // The ends of the Playlist's and Piano roll's horizontal thumbs zoom (spec: ui/scroll-bars.md §4).
@@ -6637,7 +6642,7 @@ impl App {
         // depth before it, so `mouse_down_right` can take back what the press did. A mouse
         // press leaves no mark.
         if self.touch_press {
-            if let Some(a @ (Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_))) = &action {
+            if let Some(a @ (Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_))) = &action {
                 self.touch_press_mark = Some((a.clone(), self.state.history.done()));
             }
         }
@@ -6818,7 +6823,7 @@ impl App {
                 .iter()
                 .position(|&t| t == self.state.playlist.tool)
                 .map(|i| views::playlist::TOOL_ICONS[i]),
-            Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_)) => Some(match self.state.piano.tool {
+            Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_)) => Some(match self.state.piano.tool {
                 Tool::Draw => crate::icons::Icon::Pencil,
                 Tool::Paint => crate::icons::Icon::Brush,
                 Tool::Delete => crate::icons::Icon::Delete,
@@ -7171,12 +7176,12 @@ impl App {
         if let Some(c) = action.as_ref().and_then(crate::knobs::Control::of) {
             return self.reset_control(c);
         }
-        if self.ctrl && matches!(action, Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoKeys)) {
+        if self.ctrl && matches!(action, Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_) | Action::PianoKeys)) {
             self.drag = Some(Drag::PianoRowZoom { y0: y, row0: self.state.piano.row_h });
             return;
         }
         let targets: &[Scroll] = match action {
-            Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_)) => &[Scroll::PianoX, Scroll::PianoY],
+            Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_)) => &[Scroll::PianoX, Scroll::PianoY],
             Some(Action::PianoKeys) => &[Scroll::PianoY],
             Some(Action::PianoVelocity) => &[Scroll::PianoX],
             Some(Action::PlaylistArea) => &[Scroll::PlaylistX, Scroll::PlaylistY],
@@ -7209,7 +7214,7 @@ impl App {
         // from the model.
         if touch_right {
             if let Some((a, done)) = self.touch_press_mark.take() {
-                if matches!(a, Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_))
+                if matches!(a, Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_))
                     && self.state.history.done() > done
                 {
                     // The press's own step goes, unconditionally (v0.13.13). The v0.13.17
@@ -7221,7 +7226,11 @@ impl App {
                     // copied the hold is still a paste: the paint goes, the empty grid's
                     // Paste menu opens instead.
                     crate::history::undo(&mut self.state);
-                    if matches!(action, Some(Action::PianoNote(_) | Action::PianoGrid)) {
+                    if let Some(Action::PianoNoteHandle(i)) = action {
+                        // The handle hangs off its note's end, so the press may sit
+                        // outside the note's rect, where note_at finds nothing.
+                        action = Some(Action::PianoNote(i));
+                    } else if matches!(action, Some(Action::PianoNote(_) | Action::PianoGrid)) {
                         action = match self.piano_geom().and_then(|g| crate::piano::note_at(&self.state, &g, x, y)) {
                             Some(i) => Some(Action::PianoNote(i)),
                             None => Some(Action::PianoGrid),
@@ -7334,7 +7343,7 @@ impl App {
             // the tool's own behaviour (erase in Draw, same-as-left in Select — spec: ui/piano-roll.md §9),
             // and empty grid opens the menu only in Select: in Draw/Paint the finger's press already drew a
             // note there, which the right-click's erase takes back.
-            Some(Action::PianoNote(i)) if touch_right => {
+            Some(Action::PianoNote(i) | Action::PianoNoteHandle(i)) if touch_right => {
                 let ch = crate::piano::channel(&self.state);
                 if !self.state.piano.selection(self.state.pattern, ch).contains(i) {
                     if let Some(ch) = ch {
@@ -7436,7 +7445,7 @@ impl App {
             self.damage_piano();
             return;
         }
-        if let Some(a @ (Action::PianoNote(_) | Action::PianoGrid)) = action {
+        if let Some(a @ (Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGrid)) = action {
             // Select: same as the left button; Zoom: toggle zoomed out / last zoom; the other
             // tools delete while the right button is held (spec: ui/piano-roll.md §9).
             match self.state.piano.tool {
@@ -8126,7 +8135,7 @@ impl App {
         }
         let piano_area = matches!(
             area,
-            Some(Action::PianoRuler | Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoKeys | Action::PianoVelocity)
+            Some(Action::PianoRuler | Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_) | Action::PianoKeys | Action::PianoVelocity)
         );
         if piano_area {
             let Some(g) = self.piano_geom() else { return };
@@ -8332,7 +8341,7 @@ impl App {
             piano::zoom_time(&mut self.state, &g, x, dy + dx);
             return Some(Win::PianoRoll);
         }
-        if matches!(area, Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoKeys | Action::PianoVelocity)) {
+        if matches!(area, Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_) | Action::PianoKeys | Action::PianoVelocity)) {
             let Some(g) = self.piano_geom() else { return None };
             if ctrl {
                 // Zoom time around the mouse.
@@ -9022,9 +9031,12 @@ impl App {
             return;
         };
         let tool = self.state.piano.tool;
-        if matches!(a, Action::PianoGrid | Action::PianoNote(_)) && tool != Tool::Draw {
+        if matches!(a, Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_)) && tool != Tool::Draw {
             let s = &mut self.state;
-            let note = if let Action::PianoNote(i) = *a { Some(i) } else { None };
+            let note = match *a {
+                Action::PianoNote(i) | Action::PianoNoteHandle(i) => Some(i),
+                _ => None,
+            };
             match tool {
                 Tool::Delete => {
                     piano::snapshot_as(s, "Piano roll delete note");
@@ -9111,11 +9123,12 @@ impl App {
                 // Held without a move, the new note's type cycles (Click-and-hold & special gesture functions).
                 self.hold_start(crate::hold::Kind::NewNote);
             }
-            Action::PianoNote(i) => {
+            Action::PianoNote(i) | Action::PianoNoteHandle(i) => {
                 let Some(&n) = piano::notes(s).get(i) else { return };
                 piano::snapshot(s);
                 let sel = s.piano.selection(s.pattern, Some(ch));
-                let idx = if sel.contains(&i) && tool.moves_groups() {
+                let selected = sel.contains(&i);
+                let idx = if selected && tool.moves_groups() {
                     sel
                 } else {
                     s.piano.clear_selection();
@@ -9128,7 +9141,14 @@ impl App {
                 s.piano.last_len = n.length.max(g.step);
                 s.piano.last_controls = Some(n);
                 let nr = g.note_rect(&n).unwrap_or_default();
-                self.drag = Some(if x >= nr.right() - resize_zone(nr.w) {
+                // The handle (v0.13.28): a press on a selected note's pill, or on
+                // its end as before, resizes; the body moves the note. The pill is
+                // only drawn for selected notes, so the fat zone only counts for
+                // one; an unselected note keeps the old end zone as its fallback.
+                let on_handle = matches!(*a, Action::PianoNoteHandle(_))
+                    || selected
+                        && crate::piano::note_resize_hit(&g, &n).is_some_and(|hr| hr.contains(x, y));
+                self.drag = Some(if on_handle || x >= nr.right() - resize_zone(nr.w) {
                     self.resize_cursor = true;
                     Drag::NoteResize { x0: x, orig }
                 } else {
@@ -9346,7 +9366,7 @@ impl App {
         if a == Action::PianoSplitter {
             return self.piano_split_press();
         }
-        if matches!(a, Action::PianoGrid | Action::PianoNote(_) | Action::PianoVelocity | Action::PianoKeys) {
+        if matches!(a, Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoVelocity | Action::PianoKeys) {
             self.piano_click(&a);
             return;
         }
@@ -9365,7 +9385,7 @@ impl App {
         }
         let s = &mut self.state;
         match a {
-            Action::PianoGrid | Action::PianoNote(_) | Action::PianoGhostNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
+            Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
             // The tap action bar and the toolbar's SYNC pill: handled in `playlist_act` before this match.
             Action::ClipBar(_) | Action::ClipSync => {}
             Action::PianoTool(t) => {
