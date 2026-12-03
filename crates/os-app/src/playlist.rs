@@ -1301,9 +1301,16 @@ fn channel_of(s: &State, ch: u16) -> Option<&Channel> {
 }
 
 /// The rack row of the channel an audio clip plays (`None` for pattern and automation clips).
-fn audio_clip_row(s: &State, c: &Clip) -> Option<usize> {
+pub fn audio_clip_row(s: &State, c: &Clip) -> Option<usize> {
     let ClipSource::Channel(ch) = c.source else { return None };
     s.project.channels.iter().position(|x| x.index == ch && x.kind.is_sampler())
+}
+
+/// Whether the channel's pitch still moves an audio clip's sample: not when a stretch time fits it, except in the
+/// realtime methods (v0.13.24: the pitch slider goes dim on a stretch-handle clip, whose resample stretch ignores
+/// `pitch_cents` — spec: audio/time-stretch.md "Channel pitch").
+pub fn clip_pitch_applies(s: &State, row: usize) -> bool {
+    s.project.channels.get(row).map_or(false, |ch| ch.sound.channel_pitch_applies())
 }
 
 pub fn source_name(s: &State, src: ClipSource) -> String {

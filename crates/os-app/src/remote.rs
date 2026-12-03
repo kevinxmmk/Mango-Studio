@@ -138,6 +138,7 @@ fn target_text(t: Target) -> String {
             KnobId::Send(a, b) => format!("send:{a}:{b}"),
             KnobId::ChanVol(r) => format!("chanvol:{r}"),
             KnobId::ChanPan(r) => format!("chanpan:{r}"),
+            KnobId::ChanPitch(r) => format!("chanpitch:{r}"),
             KnobId::Swing => "swing".into(),
             KnobId::Eq(m, b, f) => format!("eq:{m}:{b}:{f}"),
             // The docked effect window's parameter bars: the parameter's own encoding (read back as `Target::Param`).
@@ -163,6 +164,7 @@ fn parse_target(s: &str) -> Option<Target> {
         "send" => Target::Knob(KnobId::Send(n()? as u16, n()? as u16)),
         "chanvol" => Target::Knob(KnobId::ChanVol(n()?)),
         "chanpan" => Target::Knob(KnobId::ChanPan(n()?)),
+        "chanpitch" => Target::Knob(KnobId::ChanPitch(n()?)),
         "eq" => Target::Knob(KnobId::Eq(n()? as u16, n()? as u8, n()? as u8)),
         "fader" => Target::Fader(n()? as u16),
         "param" => Target::Param(n()?, n()?),

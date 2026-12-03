@@ -1629,6 +1629,94 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
     }
 }
 
+/// The per-clip pitch panel (v0.13.24): FLM's bottom strip for the one selected audio clip — its name, a Pitch
+/// slider in semitones, and the value. The pitch is the source channel's `pitch_cents` (the model has no per-clip
+/// pitch), so clips sharing a channel share it. The panel follows the selection, like the resize handles, and its
+/// cells run left to right: v0.13.25 adds the SYNC toggle as one more cell at the right end, without touching this
+/// layout. A clip on the bottom track can have its stretch pill under the panel; scrolling the playlist up frees it.
+const PITCH_PANEL_H: f32 = 56.0;
+
+fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
+    // The same guard as the clip bar: no popup, no pitch dialog on top, playlist in front.
+    if s.playlist.popup.is_some() || s.shown(Win::Pitch) || !s.in_front(Win::Playlist) {
+        return;
+    }
+    // One selected audio clip, with a channel row to pitch (a pattern clip has none, so no panel).
+    let [i] = s.playlist.sel.as_slice() else { return };
+    let Some(c) = pl::clips(s).get(*i) else { return };
+    if pl::source_kind(s, c.source) != pl::PickKind::Audio {
+        return;
+    }
+    let Some(row) = pl::audio_clip_row(s, c) else { return };
+    let Some(ch) = s.project.channels.get(row) else { return };
+    let t = ui.t;
+    let (sw, sh) = ui.c.size();
+    let panel = Rect::new(0.0, sh - PITCH_PANEL_H, sw, PITCH_PANEL_H);
+    let (bg, line) = (t.s(0x2f3335), t.s(0x16191a));
+    ui.c.fill_rect(panel, bg);
+    ui.c.fill_rect(Rect::new(panel.x, panel.y, panel.w, 1.0), line);
+    ui.hit(panel, Action::Swallow, "");
+    // A stretch-fitted clip (resample method) ignores the channel pitch: the slider stays, dimmed, and says why
+    // — the value is still stored and sounds again if the stretch is removed.
+    let blocked = !pl::clip_pitch_applies(s, row);
+    let dim = |c: Color| if blocked { c.with_alpha(110) } else { c };
+    let cy = panel.cy();
+    let name_font = Font::new(13);
+    let val_font = Font::new(14);
+    let name = pl::source_name(s, c.source);
+    let cents = ch.pitch_cents;
+    let value = if cents == 0 {
+        "0 st".to_string()
+    } else if cents % 100 == 0 {
+        format!("{:+} st", cents / 100)
+    } else {
+        format!("{:+.1} st", cents as f32 / 100.0)
+    };
+    let value_w = ui.c.text_width(val_font, &value);
+    let pitch_w = ui.c.text_width(name_font, "Pitch");
+    let mut name_w = ui.c.text_width(name_font, &name).min(140.0);
+    let mut track_x = 12.0 + name_w + 10.0 + pitch_w + 10.0;
+    let mut track_w = sw - 12.0 - value_w - track_x;
+    if track_w < 120.0 {
+        // A narrow phone: the name shrinks first, the slider keeps its minimum.
+        name_w = (name_w - (120.0 - track_w)).max(0.0);
+        track_x = 12.0 + name_w + 10.0 + pitch_w + 10.0;
+        track_w = sw - 12.0 - value_w - track_x;
+    }
+    let lh = ui.c.line_height(name_font);
+    ui.c.text_clip(name_font, 12.0, cy - lh / 2.0, name_w, dim(t.text_dim), &name);
+    ui.c.text(name_font, 12.0 + name_w + 10.0, cy - lh / 2.0, dim(t.text_dim), "Pitch");
+    // The track: dark, with a tick per semitone and a taller one at 0.
+    let track = Rect::new(track_x, cy - 5.0, track_w.max(1.0), 10.0);
+    ui.c.fill_rrect(track, 5.0, dim(t.s(0x16191a)));
+    for k in 0..=24 {
+        let x = track.x + track.w * k as f32 / 24.0;
+        let h = if k == 12 { 8.0 } else { 4.0 };
+        ui.c.fill_rect(Rect::new(x - 0.5, cy - h / 2.0, 1.0, h), dim(t.text.with_alpha(70)));
+    }
+    // The fill runs from the centre to the thumb; the thumb is a white pill like the resize handles.
+    let id = crate::knobs::KnobId::ChanPitch(row);
+    let v = s.knob(id);
+    let thumb_x = track.x + v * track.w;
+    let centre_x = track.x + 0.5 * track.w;
+    if (thumb_x - centre_x).abs() > 0.5 {
+        let (x0, x1) = if thumb_x < centre_x { (thumb_x, centre_x) } else { (centre_x, thumb_x) };
+        ui.c.fill_rect(Rect::new(x0, track.y, x1 - x0, track.h), dim(t.glyph));
+    }
+    ui.c.fill_circle(thumb_x, cy, 9.0, dim(Color::rgb(0xffffff)));
+    ui.c.stroke_circle(thumb_x, cy, 9.0, 1.0, Color::rgb(0x2a3136).with_alpha(140));
+    let vlh = ui.c.line_height(val_font);
+    ui.c.text(val_font, sw - 12.0 - value_w, cy - vlh / 2.0, dim(t.text), &value);
+    // A finger-tall hit on the track: a tap jumps to that pitch, a drag slides it (`Drag::KnobX`).
+    let hit = Rect::new(track.x, panel.y + 6.0, track.w, 44.0);
+    let hint = if blocked {
+        "Pitch doesn't move a stretched clip".to_string()
+    } else {
+        s.knob_text(id)
+    };
+    ui.hit(hit, Action::Knob(id), hint);
+}
+
 /// The open playlist popup menu and its submenu, and the inline text box (drawn above everything).
 pub fn paint_overlays(ui: &mut Ui, s: &State) {
     if let Some(p) = &s.playlist.popup {
@@ -1651,6 +1739,7 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         });
     }
     paint_clip_bar(ui, s);
+    paint_clip_pitch_panel(ui, s);
     if let Some(e) = &s.playlist.edit
         && let pl::EditTarget::TypeIn(t, norm) = e.target
     {

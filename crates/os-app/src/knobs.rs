@@ -34,6 +34,10 @@ pub enum KnobId {
     /// Channel rack row / plugin window (model).
     ChanVol(usize),
     ChanPan(usize),
+    /// Channel rack row `.0`'s pitch knob (model `pitch_cents`, ±1200 cents): the per-clip pitch slider's knob
+    /// (v0.13.24, spec: the FLM bottom panel's Pitch). The channel's pitch, not a clip's — clips sharing a channel
+    /// share it.
+    ChanPitch(usize),
     /// Channel rack main swing, 0..100 % (spec: ui/channel-rack.md §7; playback: flp/events/project-info.md).
     Swing,
     /// Mixer track `.0`'s equaliser: band `.1` (0 low shelf, 1 peaking, 2 high shelf), setting `.2` (0 gain, the
@@ -140,6 +144,7 @@ impl KnobId {
     pub fn notch(self) -> f32 {
         match self {
             KnobId::MasterPitch => 1.0 / 24.0,
+            KnobId::ChanPitch(_) => 1.0 / 24.0,
             // spec: ui/channel-rack.md §11 (3 % per notch; pan percent spans half the range), §7 (swing 4-5 %).
             KnobId::ChanVol(_) => 0.03,
             KnobId::ChanPan(_) => 0.015,
@@ -260,6 +265,8 @@ impl State {
             KnobId::Send(a, b) => crate::mixer::send(self, a, b).unwrap_or(0.8) as f32,
             KnobId::ChanVol(i) => self.project.channels.get(i).map_or(0.8, |c| c.volume as f32).clamp(0.0, 1.0),
             KnobId::ChanPan(i) => self.project.channels.get(i).map_or(0.5, |c| 0.5 + c.pan as f32 / 2.0).clamp(0.0, 1.0),
+            // The channel's pitch in cents, ±1200: the middle is 0, as for the main pitch.
+            KnobId::ChanPitch(i) => self.project.channels.get(i).map_or(0.5, |c| (0.5 + c.pitch_cents as f32 / 2400.0).clamp(0.0, 1.0)),
             // Main swing is project data, 0..=128 (spec: flp/events/project-info.md, event 11).
             KnobId::Swing => f32::from(self.project.swing.unwrap_or(0).min(128)) / 128.0,
             KnobId::MasterVol => f32::from(self.project.main_volume.unwrap_or(os_model::Project::MAIN_VOLUME_DEFAULT).min(16000)) / 16000.0,
@@ -349,6 +356,14 @@ impl State {
                     self.piano.dirty = true;
                 }
             }
+            KnobId::ChanPitch(i) => {
+                // Whole semitones only (±12, 100 cents each): the FLM pitch slider's steps, not a smooth cents
+                // knob — a drag lands on a semitone, as the slider's label reads it.
+                if let Some(c) = self.project.channels.get_mut(i) {
+                    c.pitch_cents = (((v - 0.5) * 24.0).round() as i32 * 100).clamp(-1200, 1200);
+                    self.piano.dirty = true;
+                }
+            }
             KnobId::Swing => {
                 self.project.swing = Some((v * 128.0).round() as u8);
                 self.piano.dirty = true;
@@ -429,6 +444,16 @@ impl State {
             KnobId::ChanPan(row) if self.is_clip_row(row) => format!("Minimum: {:.0}%", n * 100.0),
             KnobId::ChanVol(row) if self.is_clip_row(row) => format!("Maximum: {:.0}%", n * 100.0),
             KnobId::ChanPan(_) => format!("Channel panning: {}", pan_text(bipolar)),
+            // Semitones, not cents: the slider reads "+3 semitones". A value from elsewhere (automation, the plugin
+            // window's pitch knob) can sit between semitones — then one decimal, so the text never lies.
+            KnobId::ChanPitch(_) => {
+                let cents = (bipolar * 1200.0).round() as i32;
+                if cents % 100 == 0 {
+                    format!("Channel pitch: {:+} semitones", cents / 100)
+                } else {
+                    format!("Channel pitch: {:+.1} semitones", cents as f32 / 100.0)
+                }
+            }
             KnobId::MixSep(_) => crate::mixer::sep_text(f64::from(bipolar)),
             KnobId::Send(_, b) => crate::mixer::level_text(&format!("To {}", crate::mixer::name(self, b)), f64::from(n)),
             KnobId::SlotMix(..) => format!("Mix level: {:.0}%", n * 100.0),
@@ -593,6 +618,25 @@ mod tests {
         crate::prefs::set_slider(s, 3);
         app.reset_control(Control::Slider(s.label));
         assert_eq!(crate::prefs::slider(s), s.default);
+    }
+
+    /// The clip pitch knob (v0.13.24) only lands on whole semitones (±12): a
+    /// drag to +3.4 semitones reads +3, the ends clamp, and a fractional value
+    /// from elsewhere (automation) still reads honestly, one decimal.
+    #[test]
+    fn chan_pitch_knob_rounds_to_whole_semitones() {
+        let mut app = crate::app::App::new(None);
+        app.state.project = crate::app::test_project();
+        let id = KnobId::ChanPitch(0);
+        app.state.set_knob(id, 0.5 + 3.4 / 24.0);
+        assert_eq!(app.state.project.channels[0].pitch_cents, 300);
+        assert_eq!(app.state.knob_text(id), "Channel pitch: +3 semitones");
+        app.state.set_knob(id, 1.0);
+        assert_eq!(app.state.project.channels[0].pitch_cents, 1200);
+        app.state.set_knob(id, 0.0);
+        assert_eq!(app.state.project.channels[0].pitch_cents, -1200);
+        app.state.project.channels[0].pitch_cents = 250;
+        assert_eq!(app.state.knob_text(id), "Channel pitch: +2.5 semitones");
     }
 
     #[test]

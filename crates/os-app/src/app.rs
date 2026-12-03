@@ -9695,6 +9695,17 @@ impl App {
                     self.knob_x(id, r.x, r.w.max(1.0), self.mouse.0);
                 }
             }
+            // The clip pitch slider's bar (v0.13.24): a horizontal bar in both themes — a finger drags it left/right,
+            // and a tap on it jumps straight to that pitch. Not the lemon list below (that is the theme's bars) and
+            // not the vertical knob drag after it (that would turn a horizontal slider vertical on Classic).
+            Action::Knob(id @ crate::knobs::KnobId::ChanPitch(_)) => {
+                let bar = self.hits.iter().rev().find(|h| h.action == Action::Knob(id)).map(|h| h.rect);
+                if let Some(r) = bar {
+                    crate::history::knob(&mut self.state, id, false);
+                    self.drag = Some(Drag::KnobX { id, x0: r.x, w: r.w.max(1.0) });
+                    self.knob_x(id, r.x, r.w.max(1.0), self.mouse.0);
+                }
+            }
             Action::Knob(id @ (crate::knobs::KnobId::MixPan(_) | crate::knobs::KnobId::MixSep(_) | crate::knobs::KnobId::ChanPan(_) | crate::knobs::KnobId::ChanVol(_) | crate::knobs::KnobId::SlotMix(..) | crate::knobs::KnobId::MasterVol | crate::knobs::KnobId::MasterPitch)) if os_ui::kit::lemon::on(&self.theme.colors) => {
                 let bar = self.hits.iter().rev().find(|h| h.action == Action::Knob(id)).map(|h| h.rect);
                 if let Some(r) = bar {
@@ -20285,6 +20296,129 @@ mod tests {
         touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + 1.5 * g.bar_w, hr.cy());
         let clip = pl::clips(&app.state)[ci];
         assert!((i64::from(clip.length) - i64::from(orig.length) - 2 * i64::from(bar)).abs() <= 2, "snapped to two bars: {} -> {}", orig.length, clip.length);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The clip pitch panel (v0.13.24): tap an audio clip, then the slider's
+    /// hit rect and its channel row. The panel only exists while the clip is
+    /// picked, so the hit lookup is the panel's own visibility check.
+    fn pitch_slider_hold_app(c: &mut Canvas, tag: &str) -> (App, Rect, usize, std::path::PathBuf) {
+        let (mut app, on_clip, wav) = stretch_hold_app(c, tag);
+        let row = app.state.project.channels.len() - 1;
+        touch_tap(&mut app, c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let r = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::ChanPitch(row)));
+        (app, r, row, wav)
+    }
+
+    /// The pitch panel appears when one audio clip is picked: it sits at the
+    /// bottom of the screen, the clip takes the pitch, and it starts at 0.
+    /// (`add_audio_clip` already selects the new clip, so the panel is there
+    /// right after the add; the tap below re-picks it the finger's way.)
+    #[test]
+    fn pitch_panel_shows_for_selected_audio_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "shows");
+        let row = app.state.project.channels.len() - 1;
+        assert!(app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "the added clip is picked, so the panel is up");
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        let r = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::ChanPitch(row)));
+        assert!(r.y > 1000.0 && r.bottom() <= 1080.0, "the panel sits at the bottom: {r:?}");
+        assert!(pl::clip_pitch_applies(&app.state, row), "a plain clip takes the pitch");
+        assert_eq!(app.state.project.channels[row].pitch_cents, 0, "starts at 0");
+        assert_eq!(app.state.knob_text(crate::knobs::KnobId::ChanPitch(row)), "Channel pitch: +0 semitones");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The pitch panel does not exist for pattern clips: picking one leaves
+    /// no pitch slider hit anywhere.
+    #[test]
+    fn pitch_panel_absent_for_pattern_clips() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::Knob(crate::knobs::KnobId::ChanPitch(_)))), "a pattern clip has no pitch panel");
+    }
+
+    /// Dragging the pitch slider right raises the pitch in whole semitones:
+    /// 5/8 across the track is +3 (0.5 + 3/24), and the label reads it.
+    #[test]
+    fn touch_drag_pitch_slider_sets_whole_semitones() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, r, row, wav) = pitch_slider_hold_app(&mut c, "drag");
+        let id = crate::knobs::KnobId::ChanPitch(row);
+        touch_drag(&mut app, &mut c, r.cx(), r.cy(), r.x + 0.625 * r.w, r.cy());
+        assert_eq!(app.state.project.channels[row].pitch_cents, 300, "+3 semitones");
+        assert_eq!(app.state.knob_text(id), "Channel pitch: +3 semitones");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The slider rounds a fractional drag to the nearest whole semitone (+3.4
+    /// lands on +3), and a drag to the left goes negative the same way (-7).
+    #[test]
+    fn touch_drag_pitch_slider_rounds_fractional_to_whole_semitones() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, r, row, wav) = pitch_slider_hold_app(&mut c, "round");
+        let id = crate::knobs::KnobId::ChanPitch(row);
+        touch_drag(&mut app, &mut c, r.cx(), r.cy(), r.x + (0.5 + 3.4 / 24.0) * r.w, r.cy());
+        assert_eq!(app.state.project.channels[row].pitch_cents, 300, "3.4 semitones lands on +3");
+        touch_drag(&mut app, &mut c, r.x + 0.625 * r.w, r.cy(), r.x + (0.5 - 7.0 / 24.0) * r.w, r.cy());
+        assert_eq!(app.state.project.channels[row].pitch_cents, -700, "-7 semitones");
+        assert_eq!(app.state.knob_text(id), "Channel pitch: -7 semitones");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// One slider drag is one undo step, named "Clip pitch": Ctrl+Z brings
+    /// the pitch back to 0.
+    #[test]
+    fn pitch_slider_drag_is_one_undo_step() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, r, row, wav) = pitch_slider_hold_app(&mut c, "undo");
+        let before = app.state.history.len();
+        touch_drag(&mut app, &mut c, r.cx(), r.cy(), r.x + 0.625 * r.w, r.cy());
+        assert_eq!(app.state.project.channels[row].pitch_cents, 300, "+3 semitones");
+        assert_eq!(app.state.history.len(), before + 1, "one drag, one step");
+        assert_eq!(app.state.history.newest_done(), Some("Clip pitch"));
+        app.key(&winit::keyboard::Key::Character("z".into()), true, false);
+        assert_eq!(app.state.project.channels[row].pitch_cents, 0, "undo restores 0");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// A press on the slider that does not move it leaves no undo step: the
+    /// press records one, `history::settle` at the release takes it back.
+    #[test]
+    fn pitch_slider_press_without_move_leaves_no_step() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, r, row, wav) = pitch_slider_hold_app(&mut c, "tap");
+        let before = app.state.history.len();
+        touch_tap(&mut app, &mut c, r.cx(), r.cy());
+        assert_eq!(app.state.project.channels[row].pitch_cents, 0, "a tap on the thumb changes nothing");
+        assert_eq!(app.state.history.len(), before, "no step for a press that changes nothing");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// A clip stretched with the handle (v0.13.22, resample method) ignores
+    /// the channel pitch: the slider stays but is dimmed, and its hint says
+    /// why instead of the pitch text.
+    #[test]
+    fn pitch_panel_dimmed_for_stretched_clips() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "blocked");
+        let ci = pl::clips(&app.state).len() - 1;
+        let row = app.state.project.channels.len() - 1;
+        assert!(pl::clip_pitch_applies(&app.state, row), "a plain clip takes the pitch");
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + g.bar_w, hr.cy());
+        assert!(app.state.project.channels[row].sound.stretch_time().is_some(), "stretched");
+        assert!(!pl::clip_pitch_applies(&app.state, row), "a resample-stretched clip ignores the pitch");
+        frame(&mut app, &mut c, None);
+        let hit = app.hits.iter().rev().find(|h| h.action == Action::Knob(crate::knobs::KnobId::ChanPitch(row))).expect("the slider stays, dimmed");
+        assert_eq!(hit.hint, "Pitch doesn't move a stretched clip");
         let _ = std::fs::remove_file(&wav);
     }
 
