@@ -980,6 +980,10 @@ pub enum Drag {
     NoteMute { on: bool },
     /// Paint tool: notes back to back on `key` from `start`, `len` apart (§9).
     NotePaint { key: i32, start: u32, len: u32 },
+    /// Draw tool on empty grid, touch only: the note is placed only once the finger actually drags
+    /// (tap-vs-drag, as the playlist's `PlDrag::PaintPending`); a tap leaves nothing (v0.13.29 —
+    /// stray notes from taps that miss the resize handle).
+    NoteDrawPending { x0: f32, y0: f32 },
     /// Select tool marquee from (x0, y0); `base` = selection kept (Ctrl adds).
     Marquee { x0: f32, y0: f32, base: Vec<usize> },
     /// Slice tool line, Zoom tool box, Playback scrub.
@@ -5994,6 +5998,31 @@ impl App {
                 Drag::NoteErase => self.erase_at(x, y),
                 Drag::NoteMute { on } => self.mute_at(x, y, on),
                 Drag::NotePaint { key, start, len } => self.paint_notes(key, start, len),
+                Drag::NoteDrawPending { x0, y0 } => {
+                    // Not a drag yet: the finger has not travelled past the touch slop, so
+                    // nothing is placed — a tap leaves nothing behind, and a hold never paints
+                    // either (the hold's wobble stays inside the same slop). Past it, the press
+                    // becomes the note it would have been, placed where the finger came down,
+                    // and the drag carries on from there.
+                    if (x - x0).abs().max((y - y0).abs()) >= self.touch_slop() {
+                        if let (Some(g), Some(ch)) = (self.piano_geom(), piano::channel(&self.state)) {
+                            let s = &mut self.state;
+                            piano::snapshot_as(s, "Piano roll add note");
+                            let i = piano::add_note(s, ch, crate::piano_snap::place(s, &g, g.tick_at(x0), self.alt), g.key_at(y0));
+                            let i = piano::paint_mono(s, i);
+                            let n = piano::notes(s)[i];
+                            s.piano.last_len = n.length;
+                            let orig = vec![(i, n)];
+                            self.drag = Some(Drag::NoteMove { x0, y0, orig: orig.clone() });
+                            let play = self.audition();
+                            self.hold_key(Some(i32::from(n.key)), play);
+                            self.hold_start(crate::hold::Kind::NewNote);
+                            self.drag_notes(x0, y0, &orig, false);
+                            self.state.piano.dirty = true;
+                            self.damage_piano();
+                        }
+                    }
+                }
                 Drag::Marquee { x0, y0, base } => {
                     let r = Rect::span(x0.min(x), x0.max(x), y0.min(y), y0.max(y));
                     self.state.piano.overlay = Some(Overlay::Marquee(r));
@@ -9111,6 +9140,16 @@ impl App {
         let s = &mut self.state;
         match *a {
             Action::PianoGrid => {
+                if self.touch_press {
+                    // A finger's press on empty grid: a tap must not paint a note (v0.13.29 —
+                    // stray notes from taps that miss the resize handle, user refinement
+                    // 2026-12-02 17:48 WIB, as the playlist's `PlDrag::PaintPending`). The note
+                    // is only placed once the finger actually drags (`Drag::NoteDrawPending`);
+                    // a tap leaves nothing.
+                    s.piano.clear_selection();
+                    self.drag = Some(Drag::NoteDrawPending { x0: x, y0: y });
+                    return;
+                }
                 piano::snapshot_as(s, "Piano roll add note");
                 s.piano.clear_selection();
                 let i = piano::add_note(s, ch, crate::piano_snap::place(s, &g, g.tick_at(x), self.alt), g.key_at(y));

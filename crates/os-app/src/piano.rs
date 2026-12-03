@@ -416,10 +416,13 @@ impl Geom {
 /// half in and half out of the note, so it reads as a handle, not note body.
 pub const NOTE_RESIZE_PILL_W: f32 = 10.0;
 
-/// The finger zone around a resize handle: 5 logical px each side, so the grab
-/// is ~20 logical px wide — ~55 physical px on a ~2.75x phone screen, well
-/// past the 24 physical px a finger needs (cf. `TOUCH_SLOP_PX`).
-pub const NOTE_RESIZE_HIT_OUTSET: f32 = 5.0;
+/// The finger zone around a resize handle: 8 logical px each side, so the grab
+/// is ~26 logical px wide — ~70 physical px on a ~2.75x phone screen, well
+/// past the 24 physical px a finger needs (cf. `TOUCH_SLOP_PX`). v0.13.29:
+/// widened from 5 px — a finger aiming at the pill may land a finger's width
+/// off it, and that press must still grab the handle, never the note body or
+/// the empty grid beside it.
+pub const NOTE_RESIZE_HIT_OUTSET: f32 = 8.0;
 
 pub fn note_resize_pill(g: &Geom, n: &Note) -> Option<Rect> {
     let nr = g.note_rect(n)?;
@@ -433,11 +436,18 @@ pub fn note_resize_badge(pill: &Rect) -> Rect {
 }
 
 /// The press zone of a note's resize handle: the pill and its badge, fattened
-/// for a finger. A press here starts a NoteResize drag.
+/// for a finger, plus the note's whole right-end band, full row height. A press
+/// here starts a NoteResize drag. v0.13.29: the band (14 px in from the end, 10 px
+/// past it) is what makes the grab stick — a finger aiming at the pill lands
+/// somewhere in the note's end band far more often than exactly on the 10 px pill,
+/// and a press there used to fall through to the body (a move) or the empty grid
+/// (a new note), which is how a handle drag turned into paint.
 pub fn note_resize_hit(g: &Geom, n: &Note) -> Option<Rect> {
+    let nr = g.note_rect(n)?;
     let pill = note_resize_pill(g, n)?;
     let badge = note_resize_badge(&pill);
-    Some(pill.outset(NOTE_RESIZE_HIT_OUTSET).union(&badge.outset(3.0)))
+    let band = Rect::new(nr.right() - 14.0, nr.y, 24.0, nr.h);
+    Some(pill.outset(NOTE_RESIZE_HIT_OUTSET).union(&badge.outset(5.0)).union(&band))
 }
 
 /// Where the current pattern plays in the song: each clip of it that sounds (not muted, on a track that is on), as

@@ -448,14 +448,173 @@ mod tests {
         app.mouse_up();
         let d = notes(&app)[0];
         assert_eq!((d.position, d.length), (b.position, b.length + unit));
-        // 12 px in from the end is past both the old zone and the handle zone:
-        // that press moves the note instead.
+        // 20 px in from the end is past the handle's end band (v0.13.29: 14 px in)
+        // and the old end zone: that press moves the note instead.
         app.paint(&mut c, None);
         let g = app.piano_geom().unwrap();
         let nr = g.note_rect(&d).unwrap();
-        press(&mut app, nr.right() - 12.0, nr.cy());
+        press(&mut app, nr.right() - 20.0, nr.cy());
         assert!(matches!(app.drag, Some(crate::app::Drag::NoteMove { .. })), "inside the body moves");
         app.mouse_up();
+    }
+
+    // v0.13.29: the handle must be grabbable by a finger, not just by a mouse at the
+    // pill's centre — "susah banget di geser" (user 2026-12-03 19:20 WIB).
+    /// The handle's press zone is finger-wide: it covers the note's whole right-end
+    /// band (14 px in, 10 px past the end, full row height), so a press that lands
+    /// a finger's width off the pill still resizes — it never falls through to the
+    /// note body (a move) or the empty grid beside it (a new note).
+    #[test]
+    fn handle_grab_zone_is_finger_wide_and_never_falls_to_paint() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        press(&mut app, x, y);
+        app.mouse_up();
+        let a = notes(&app)[0];
+        let ch = piano::channel(&app.state).unwrap();
+        app.state.piano.select(app.state.pattern, ch, vec![0]);
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let nr = g.note_rect(&a).unwrap();
+        let hit = piano::note_resize_hit(&g, &a).expect("a hit zone");
+        assert!(hit.w >= 26.0, "finger-wide: {hit:?}");
+        assert!(hit.contains(nr.right() - 12.0, nr.cy()), "12 px in from the end grabs");
+        assert!(hit.contains(nr.right() + 10.0, nr.cy()), "10 px past the end grabs");
+        assert!(hit.contains(nr.right(), nr.y + 1.0), "top of the row grabs");
+        assert!(hit.contains(nr.right(), nr.bottom() - 1.0), "bottom of the row grabs");
+        let unit = crate::piano_snap::unit(&app.state).expect("a snap");
+        // 12 px in from the end: outside the old zone, inside the new band — resize, not a move.
+        press(&mut app, nr.right() - 12.0, nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteResize { .. })), "12 px in still resizes");
+        app.mouse_move(nr.right() - 12.0 + unit as f32 * g.ppt, nr.cy());
+        app.mouse_up();
+        assert_eq!(notes(&app).len(), 1, "no note created");
+        assert_eq!(notes(&app)[0].length, a.length + unit, "and it lengthened");
+        // 12 px past the end, on empty grid: resize, never a new note.
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let b = notes(&app)[0];
+        let nr = g.note_rect(&b).unwrap();
+        press(&mut app, nr.right() + 12.0, nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteResize { .. })), "12 px past the end still resizes");
+        app.mouse_move(nr.right() + 12.0 + unit as f32 * g.ppt, nr.cy());
+        app.mouse_up();
+        assert_eq!(notes(&app).len(), 1, "a missed handle press never paints a note");
+        assert_eq!(notes(&app)[0].length, b.length + unit, "and it lengthened");
+    }
+
+    // v0.13.29: the handle bug — a finger's tap that misses the resize handle must not leave a
+    // stray note on the empty grid (tap-vs-drag, as the playlist's `PlDrag::PaintPending`).
+    /// A touch tap on empty grid places nothing: no note, no undo step. A mouse click still
+    /// places on the press, as before.
+    #[test]
+    fn draw_touch_tap_on_empty_grid_places_no_note() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        let steps = app.state.history.len();
+        app.touch_press = true;
+        press(&mut app, x, y);
+        assert!(notes(&app).is_empty(), "nothing placed on the press");
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteDrawPending { .. })), "pending, not placed");
+        app.mouse_up();
+        app.touch_press = false;
+        assert!(notes(&app).is_empty(), "a touch tap on empty grid places nothing");
+        assert_eq!(app.state.history.len(), steps, "no undo step either");
+        // A mouse click on the same spot still places on the press.
+        press(&mut app, x, y);
+        assert_eq!(notes(&app).len(), 1, "a mouse click still places on the press");
+        app.mouse_up();
+        assert_eq!(app.state.history.len(), steps + 1, "one step");
+    }
+
+    // v0.13.29
+    /// A touch drag from empty grid places the note where the finger came down, then moves it
+    /// with the drag; one drag is one undo step, and one undo takes it back.
+    #[test]
+    fn draw_touch_drag_from_empty_grid_places_and_moves_the_note() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        let g = app.piano_geom().unwrap();
+        let unit = crate::piano_snap::unit(&app.state).expect("a snap");
+        let at = crate::piano_snap::place(&app.state, &g, g.tick_at(x), false);
+        let steps = app.state.history.len();
+        app.touch_press = true;
+        press(&mut app, x, y);
+        assert!(notes(&app).is_empty(), "nothing placed on the press");
+        // Inside the touch slop (32 px at scale 1.0): still nothing.
+        app.mouse_move(x + 5.0, y);
+        assert!(notes(&app).is_empty(), "a wobble inside the slop places nothing");
+        // Past it: three steps right.
+        let step_px = unit as f32 * g.ppt;
+        app.mouse_move(x + 3.0 * step_px, y);
+        assert_eq!(notes(&app).len(), 1, "placed once the finger drags");
+        app.mouse_up();
+        app.touch_press = false;
+        let n = notes(&app)[0];
+        assert_eq!(n.key, k as u16, "same row");
+        assert_eq!(n.position, at + 3 * unit, "placed at the press, dragged three steps");
+        assert_eq!(app.state.history.len(), steps + 1, "one drag, one undo step");
+        undo(&mut app);
+        assert!(notes(&app).is_empty(), "one undo takes it back");
+    }
+
+    // v0.13.29
+    /// A handle drag resizes the selection and creates no note; a marquee over a grid of notes
+    /// selects them and creates none either — the pills follow the selection, they never spawn it.
+    #[test]
+    fn handle_drag_and_marquee_create_no_note() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        press(&mut app, x, y);
+        app.mouse_up();
+        let (x2, y2) = grid_point(&app, 6, k + 2);
+        press(&mut app, x2, y2);
+        app.mouse_up();
+        let before = notes(&app);
+        assert_eq!(before.len(), 2);
+        let ch = piano::channel(&app.state).unwrap();
+        app.state.piano.select(app.state.pattern, ch, vec![0, 1]);
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let unit = crate::piano_snap::unit(&app.state).expect("a snap");
+        let pill = piano::note_resize_pill(&g, &before[0]).expect("a pill");
+        press(&mut app, pill.cx(), pill.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteResize { .. })), "the pill resizes");
+        app.mouse_move(pill.cx() + 2.0 * unit as f32 * g.ppt, pill.cy());
+        app.mouse_up();
+        assert_eq!(notes(&app).len(), 2, "a handle drag creates no note");
+        assert_eq!(notes(&app)[0].length, before[0].length + 2 * unit, "and still resizes");
+        // A marquee over a grid: build one (4 ticks x 3 rows) and sweep it.
+        let mut app = piano_app(&mut c);
+        let ch = piano::channel(&app.state).unwrap();
+        for row in 0..3 {
+            for step in [2, 6, 10, 14] {
+                let (nx, _) = grid_point(&app, step, k + row);
+                let g = app.piano_geom().unwrap();
+                let tick = crate::piano_snap::place(&app.state, &g, g.tick_at(nx), false);
+                piano::add_note(&mut app.state, ch, tick, k + row);
+            }
+        }
+        assert_eq!(notes(&app).len(), 12, "the grid");
+        app.state.piano.tool = piano::Tool::Select;
+        app.paint(&mut c, None);
+        let (x0, y0) = grid_point(&app, 1, k + 3);
+        let (x1, y1) = grid_point(&app, 15, k - 1);
+        press(&mut app, x0, y0);
+        assert!(matches!(app.drag, Some(crate::app::Drag::Marquee { .. })), "a marquee, not a note");
+        app.mouse_move(x1, y1);
+        app.mouse_up();
+        assert_eq!(notes(&app).len(), 12, "a marquee creates no note");
+        let sel = app.state.piano.selection(app.state.pattern, Some(ch));
+        assert_eq!(sel.len(), 12, "the whole grid is selected");
     }
 
     // spec: ui/settings-choices.md "Input: Click-and-hold and both mouse buttons (2026-10-16)"
