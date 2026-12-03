@@ -478,7 +478,7 @@ mod tests {
         app.paint(&mut c, None);
         let g = app.piano_geom().unwrap();
         let nr = g.note_rect(&a).unwrap();
-        let hit = piano::note_resize_hit(&g, &a).expect("a hit zone");
+        let hit = piano::note_resize_hit(&g, &a, false).expect("a hit zone");
         assert!(hit.w >= 26.0, "finger-wide: {hit:?}");
         assert!(hit.contains(nr.right() - 12.0, nr.cy()), "12 px in from the end grabs");
         assert!(hit.contains(nr.right() + 10.0, nr.cy()), "10 px past the end grabs");
@@ -503,6 +503,49 @@ mod tests {
         app.mouse_up();
         assert_eq!(notes(&app).len(), 1, "a missed handle press never paints a note");
         assert_eq!(notes(&app)[0].length, b.length + unit, "and it lengthened");
+    }
+
+    // v0.13.31: Select is the handle-manipulation mode (user 2026-12-03 20:45 WIB) — its grab zone is 30 px in
+    // from the note's end, so a press 26 px in still resizes; in Draw that same press moves the note.
+    #[test]
+    fn select_mode_grabs_the_note_handle_from_further_in() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = piano_app(&mut c);
+        let k = mid_key(&app);
+        let (x, y) = grid_point(&app, 2, k);
+        press(&mut app, x, y);
+        app.mouse_up();
+        let a = notes(&app)[0];
+        let ch = piano::channel(&app.state).unwrap();
+        app.state.piano.select(app.state.pattern, ch, vec![0]);
+        app.paint(&mut c, None);
+        // Lengthen the note twice, so it is wide enough for the full Select band (a one-step note is 24 px).
+        let unit = crate::piano_snap::unit(&app.state).expect("a snap");
+        let g = app.piano_geom().unwrap();
+        let nr = g.note_rect(&a).unwrap();
+        press(&mut app, nr.right() - 12.0, nr.cy());
+        app.mouse_move(nr.right() - 12.0 + 2.0 * unit as f32 * g.ppt, nr.cy());
+        app.mouse_up();
+        let a = notes(&app)[0];
+        assert!(a.length >= 3 * unit, "three steps long: {}", a.length);
+        app.state.piano.tool = piano::Tool::Select;
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let nr = g.note_rect(&a).unwrap();
+        let hit = piano::note_resize_hit(&g, &a, true).expect("a hit zone");
+        assert!(hit.w >= 40.0, "Select is finger-wide: {hit:?}");
+        assert!(hit.contains(nr.right() - 26.0, nr.cy()), "26 px in grabs in Select");
+        press(&mut app, nr.right() - 26.0, nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteResize { .. })), "26 px in resizes in Select");
+        app.mouse_up();
+        // Back in Draw, the same press is past the 14 px band: it moves the note.
+        app.state.piano.tool = piano::Tool::Draw;
+        app.paint(&mut c, None);
+        let g = app.piano_geom().unwrap();
+        let nr = g.note_rect(&a).unwrap();
+        press(&mut app, nr.right() - 26.0, nr.cy());
+        assert!(matches!(app.drag, Some(crate::app::Drag::NoteMove { .. })), "26 px in moves in Draw");
+        app.mouse_up();
     }
 
     // v0.13.29: the handle bug — a finger's tap that misses the resize handle must not leave a

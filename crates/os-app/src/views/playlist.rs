@@ -162,32 +162,20 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let bar_w = s.playlist_bar_w;
     let bar_t = (g.ppq * 4) as f32;
 
-    // Overview (horizontal scroll bar with a miniature of the clips) + ruler. The song extends 16 bars past
-    // its last clip, at least 100 bars; 500 tracks.
+    // Ruler + the scroll axes' registration only: the overview bar (the horizontal scroll bar with a
+    // miniature of the clips) and the vertical scroll bar are gone (v0.13.31 — the user asked for them
+    // removed, scroll by finger drag instead), but `scroll_set` clamps PlaylistX/Y against these bars'
+    // `max`. The song extends 16 bars past its last clip, at least 100 bars; 500 tracks.
     let last = pl::clips(s).iter().map(|c| c.end() as f32 / bar_t).fold(0.0, f32::max);
     let bars = (last.ceil() + 16.0).max(100.0);
-    let (hbar, vbar) = bar_sizes();
-    // The same arithmetic `overview_rect` does (`grid.y` is `grid_rect`'s), so the two agree to the bit at the
-    // fractional band scales (`views::toolbar_scale_fit`).
+    // The overview bar's old rect: the registration track only (its length sizes the thumb).
     let grid_y = client.y + 42.0 + if has_markers { MARKER_H } else { 0.0 };
-    let over = Rect::new(grid_x, grid_y - if has_markers { MARKER_H } else { 0.0 } - 41.0, grid_w, hbar);
-    debug_assert_eq!(over, overview_rect(s, grid));
-    super::scrollbar(ui, over, false, sx, grid_w, bars * bar_w, crate::app::Scroll::PlaylistX);
-    // High visibility: two lighter edges at the top and bottom of the track, around the thumb (spec:
-    // ui/settings-choices.md "Display: PPI ruler, Force refreshes, Thick lines, High visibility").
-    if crate::high_visibility::on() && over.h >= 6.0 {
-        for (i, hex) in crate::high_visibility::PLAYLIST_EDGES.into_iter().enumerate() {
-            let k = i as f32;
-            ui.c.fill_rect(Rect::new(over.x, over.y + k, over.w, 1.0), t.s(hex));
-            ui.c.fill_rect(Rect::new(over.x, over.bottom() - 1.0 - k, over.w, 1.0), t.s(hex));
-        }
-    }
-    overview(ui, s, over, bars * bar_t);
+    let over = Rect::new(grid_x, grid_y - if has_markers { MARKER_H } else { 0.0 } - 41.0, grid_w, 18.0);
+    super::register_bar(ui, over, false, sx, grid_w, bars * bar_w, crate::app::Scroll::PlaylistX);
     let ruler = ruler_rect(s, grid);
     ruler_paint(ui, s, &g, ruler, f);
-    ui.c.fill_rect(Rect::new(grid_x + grid_w + 4.0, client.y + 1.0, vbar, client.h), t.scrollbar);
-    let vtrack = Rect::new(grid_x + grid_w + 4.0, grid_y, vbar, (r.bottom() - grid_y).max(0.0));
-    super::scrollbar(ui, vtrack, true, sy, vtrack.h, g.rows.total(), crate::app::Scroll::PlaylistY);
+    let vtrack = Rect::new(grid_x + grid_w + 4.0, grid_y, 18.0, (r.bottom() - grid_y).max(0.0));
+    super::register_bar(ui, vtrack, true, sy, vtrack.h, g.rows.total(), crate::app::Scroll::PlaylistY);
     if has_markers {
         markers_paint(ui, s, &g, Rect::new(grid_x, lane_y, grid_w, MARKER_H));
     }
@@ -291,23 +279,10 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     resize_zones(ui, s, Win::Playlist, outer);
 }
 
-/// The overview bar above `grid` (a miniature of the clips that is also the horizontal scroll bar, §1).
-pub fn overview_rect(s: &State, grid: Rect) -> Rect {
-    let lane_y = grid.y - if pl::markers(s).is_empty() { 0.0 } else { MARKER_H };
-    Rect::new(grid.x, lane_y - 41.0, grid.w, bar_sizes().0)
-}
-
-/// The time ruler above `grid`, 3 px under the overview bar: 17 px tall, taller by what thin scroll bars free.
+/// The time ruler above `grid`, 3 px under the (removed) overview bar's old band: 17 px tall.
 pub fn ruler_rect(s: &State, grid: Rect) -> Rect {
-    let o = overview_rect(s, grid);
-    Rect::new(grid.x, o.bottom() + 3.0, grid.w, 17.0 + 18.0 - o.h)
-}
-
-/// Thickness of the overview bar (the horizontal scroll bar) and of the vertical scroll bar: 18 px, or 9 and 10 px
-/// with "Small scrollbars in editors" (FL measured 17 → 9 and about 19 → 10 px; spec: ui/settings-choices.md
-/// "Miscellaneous").
-fn bar_sizes() -> (f32, f32) {
-    if super::small_scrollbars() { (9.0, 10.0) } else { (18.0, 18.0) }
+    let lane_y = grid.y - if pl::markers(s).is_empty() { 0.0 } else { MARKER_H };
+    Rect::new(grid.x, lane_y - 20.0, grid.w, 17.0)
 }
 
 /// The grid the playlist would paint now: None while it is collapsed to its title bar.
@@ -371,33 +346,34 @@ pub fn drop_ghost(s: &State, grid: Rect, x: f32, y: f32) -> Option<DropGhost> {
 }
 
 /// The parts of a playlist painted with its grid at `grid` that follow the view (`App::playlist_scrolled`): the
-/// grid, the ruler and marker lane above it (sideways), the track headers (up and down); and the scroll bars.
+/// grid, the ruler and marker lane above it (sideways), the track headers (up and down). The scroll bars are gone
+/// (v0.13.31): `overview` is the ruler now (the damage target on a scroll) and `vbar` is empty.
 pub struct ScrollParts {
     pub grid: Rect,
     pub ruler: Rect,
     pub lane: Option<Rect>,
     pub heads: Rect,
     pub overview: Rect,
-    /// The vertical scroll bar's column.
+    /// The vertical scroll bar's column (empty: the bar is gone).
     pub vbar: Rect,
 }
 
 pub fn scroll_parts(s: &State, grid: Rect) -> ScrollParts {
-    let overview = overview_rect(s, grid);
     ScrollParts {
         grid,
         ruler: ruler_rect(s, grid),
-        lane: (!pl::markers(s).is_empty()).then(|| Rect::new(grid.x, overview.y + 41.0, grid.w, MARKER_H)),
+        lane: (!pl::markers(s).is_empty()).then(|| Rect::new(grid.x, grid.y - MARKER_H, grid.w, MARKER_H)),
         heads: Rect::new(grid.x - 110.0, grid.y, 98.0, grid.h),
-        vbar: Rect::new(grid.right(), overview.y, 4.0 + bar_sizes().1, grid.bottom() - overview.y),
-        overview,
+        vbar: Rect::new(0.0, 0.0, 0.0, 0.0),
+        overview: ruler_rect(s, grid),
     }
 }
 
 /// The arrangement grid in a window laid out at `r` with client rect `client` (see `super::frame_rects`).
+/// The grid runs to the window's right edge now: the vertical scroll bar is gone (v0.13.31).
 fn grid_rect(s: &State, r: Rect, client: Rect) -> Rect {
     let grid_x = r.x + 162.0 + 98.0 + 12.0;
-    let grid_w = (r.right() - grid_x - 4.0 - bar_sizes().1).max(1.0);
+    let grid_w = (r.right() - grid_x - 4.0).max(1.0);
     let grid_y = client.y + 42.0 + if pl::markers(s).is_empty() { 0.0 } else { MARKER_H };
     Rect::new(grid_x, grid_y, grid_w, (r.bottom() - grid_y).max(0.0))
 }
@@ -639,38 +615,6 @@ fn preview(ui: &mut Ui, s: &State, src: ClipSource, r: Rect, tall: bool, face: C
             ui.c.polyline(&pts, 1.5, cc(t, CURVE));
         }
         _ => {}
-    }
-}
-
-/// Miniature of the arrangement inside the overview bar (§1).
-fn overview(ui: &mut Ui, s: &State, over: Rect, total_ticks: f32) {
-    let cs = pl::clips(s);
-    let k = over.w / total_ticks.max(1.0);
-    if !cs.is_empty() {
-        let top = cs.iter().map(|c| c.track).min().unwrap_or(0);
-        let bottom = cs.iter().map(|c| c.track).max().unwrap_or(0);
-        let span = f32::from(bottom - top + 1).max(1.0);
-        let row_h = ((over.h - 6.0) / span).clamp(1.0, 3.0);
-        for c in cs {
-            let col = pl::source_color(s, c.source).map(rgb).unwrap_or(ui.t.clip).shade(0.2);
-            let y = over.y + 3.0 + f32::from(c.track - top) / span * (over.h - 6.0);
-            ui.c.fill_rect(Rect::new(over.x + c.position as f32 * k, y, (c.length as f32 * k).max(1.0), row_h), col.with_alpha(170));
-        }
-    }
-    // A flag per time marker (§7a "Look"): a 5 x 5 px right triangle with its upright edge on the marker's place, in its
-    // action's colour, the edge a darker shade.
-    for m in pl::markers(s) {
-        let x = (over.x + m.position as f32 * k).round();
-        let col = Color::rgb(match m.kind {
-            TimeMarker::PLAIN | TimeMarker::LOOP | TimeMarker::SKIP => 0xffffa9,
-            TimeMarker::MARKER_LOOP => 0xa9ffff,
-            TimeMarker::PAUSE => 0xffa9ff,
-            TimeMarker::START => 0xff0000,
-            _ => 0xffffff,
-        });
-        let y = over.y + 1.0;
-        ui.c.fill_polygon(&[(x, y), (x + 6.0, y), (x, y + 6.0)], col.shade(-0.4));
-        ui.c.fill_polygon(&[(x, y), (x + 5.0, y), (x, y + 5.0)], col);
     }
 }
 

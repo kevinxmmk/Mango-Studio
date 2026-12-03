@@ -442,15 +442,13 @@ mod tests {
         set_slider(&SMOOTHING, 128);
         let t = Scroll::PianoY;
         let v0 = app.scroll_get(t);
-        let r = app.hits.iter().find(|h| h.action == Action::ScrollStep(t, 1)).expect("the down arrow").rect;
-        app.mouse_move(r.cx(), r.cy());
-        app.mouse_down();
-        app.mouse_up();
+        // Driven straight through the step action (v0.13.31: the scroll-bar arrows are gone
+        // with the bars).
+        app.act(Action::ScrollStep(t, 1));
         let one = app.smooth.of(Axis::Bar(t)).expect("eases").target;
         app.ease_step(10.0);
         app.paint(&mut c, None);
-        app.mouse_down();
-        app.mouse_up();
+        app.act(Action::ScrollStep(t, 1));
         let two = app.smooth.of(Axis::Bar(t)).expect("still easing").target;
         assert_eq!(two - one, one - f64::from(v0), "a second step on");
         app.ease_to_end();

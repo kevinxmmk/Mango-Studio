@@ -1263,7 +1263,17 @@ impl Engine {
                 let mut how = played
                     .filter(|_| plays_sample)
                     .map_or(Stretching::None, |(frames, r)| ch.sound.stretching(frames as f64 / f64::from(r.max(1)), tick_tempo));
-                if library.resample_stretches {
+                // v0.13.31: only sampler channels are downgraded — Lemon Sampler plays those by resampling, so their
+                // notes must stay resampled for the hosted and engine-played paths to sound the same (a sampler's
+                // sound must not depend on how the engine was built: `Engine::new` plus an instrument attached
+                // later has to agree with `with_instruments`). Audio clips are never hosted — the engine always
+                // plays them itself — so they keep their realtime, pitch-preserving stretch, and SYNC holds the
+                // duration while the pitch knob moves. Before this, every channel was downgraded on the main audio
+                // thread (`host_library`), and the pitch knob moved the rate instead (+12 semitones = half the
+                // duration). A sampler channel without an instance keeps the old resample behaviour for the same
+                // reason: it must agree with the hosted path. (Note: `is_sampler()` also covers audio clips — the
+                // match here is deliberately the single `Sampler` kind.)
+                if library.resample_stretches && matches!(ch.kind, ChannelKind::Sampler) {
                     if let Stretching::Whole { factor, .. } | Stretching::Realtime { factor, .. } = how {
                         how = Stretching::Resample { speed: 1.0 / factor };
                     }
@@ -2260,7 +2270,7 @@ impl Engine {
     /// effect states carry over when the mixer layout is unchanged. Edits are heard from the next tick: ringing voices
     /// take the new channel volume / pan and mixer levels (ramped). A tempo change keeps the tick position and sizes
     /// the ticks after it.
-    pub fn continue_from(&mut self, old: &mut Engine) {
+    pub fn continue_from(&mut self, old: &mut Engine, library: &mut SampleLibrary) {
         self.looping = old.looping;
         self.loop_range = old.loop_range;
         self.truncated_on_transport = old.truncated_on_transport;
@@ -2335,6 +2345,45 @@ impl Engine {
             if o.bend != 0.0 {
                 new.bend = o.bend;
                 new.retune(new.knob);
+            }
+        }
+        // A pitch edit reaches a ringing realtime-stretch voice live (v0.13.31): its copy was stretched at the old
+        // pitch, so the copy is swapped in place for one stretched at the new pitch — the library caches it per
+        // transpose, so dragging the knob back reuses it. The factor is unchanged, so the copy has the same frame
+        // count and the voice's position maps 1:1; the buffer index stays, so late triggers and other voices on the
+        // same key follow. A changed factor means a new length, so the voice finishes on its old copy and a new
+        // trigger takes the new one.
+        {
+            let mut done: Vec<(usize, u16)> = Vec::new();
+            for v in &mut self.voices {
+                let c = v.channel;
+                if done.contains(&(c, v.key)) {
+                    continue;
+                }
+                let (Some((factor, cents)), Some(old_rt)) = (self.channels.get(c).and_then(|ch| ch.realtime), old.channels.get(c).and_then(|ch| ch.realtime)) else { continue };
+                if old_rt.0 != factor {
+                    continue;
+                }
+                let Some(ch) = self.channels.get(c) else { continue };
+                if old.channels.get(c).is_some_and(|o| o.pitch_from_60() == ch.pitch_from_60()) && old_rt.1 == cents {
+                    continue;
+                }
+                let Some(s) = ch.sample.clone() else { continue };
+                let transpose = laws::playback_rate(v.key, 0) * laws::cents_rate(ch.pitch_from_60()) * 2f64.powf(cents / 1200.0);
+                let stretched = library.stretched(&s, stretched_frames(s.frames(), factor), transpose);
+                // The voice's own entry, at its buffer index: `adopt` may have pushed the old copy behind a fresh
+                // one the build already made for this key, so the first entry for the key is not necessarily the
+                // one this voice plays.
+                if v.buf > 0 {
+                    if let Some(ch) = self.channels.get_mut(c) {
+                        if let Some(entry) = ch.keyed.get_mut(usize::from(v.buf) - 1) {
+                            if entry.0 == v.key {
+                                entry.1 = stretched;
+                                done.push((c, v.key));
+                            }
+                        }
+                    }
+                }
             }
         }
         // Notes held at the instruments (mono / polyphony / glide state) carry over.
@@ -5974,7 +6023,7 @@ mod tests {
         p.main_pitch = Some(200);
         let mut e2 = Engine::new(&p, &mut lib, 48000, PlayMode::Pattern(1));
         e2.set_instrument(0, log.clone());
-        e2.continue_from(&mut e);
+        e2.continue_from(&mut e, &mut lib);
         drop(e);
         e2.process(&mut out);
         assert_eq!(log.lock().unwrap().tuned, [(69, 2.0)]);
@@ -6014,14 +6063,14 @@ mod tests {
         p.main_pitch = Some(300);
         let mut e2 = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
         e2.set_instrument(0, log.clone());
-        e2.continue_from(&mut e);
+        e2.continue_from(&mut e, &mut lib);
         e2.render_ticks(48, &mut out);
         assert_eq!(log.lock().unwrap().0, vec![(60, 3.0)]);
         // A channel that does not follow the main pitch is left alone.
         p.channels[0].misc.main_pitch = false;
         let mut e3 = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
         e3.set_instrument(0, log.clone());
-        e3.continue_from(&mut e2);
+        e3.continue_from(&mut e2, &mut lib);
         e3.render_ticks(48, &mut out);
         assert_eq!(log.lock().unwrap().0, vec![(60, 3.0), (60, 0.0)], "back to its own pitch");
     }
@@ -6585,6 +6634,75 @@ mod tests {
         p.channels[0].sample_path = wav.path();
         let out = render(&p);
         assert!(rms(&left(&out, 44100.0, 0.6, 0.8)) < 0.01, "resampled: over after half a second");
+    }
+
+    // v0.13.31: SYNC + pitch on the app's real path. The main audio thread runs on a host library
+    // (`resample_stretches = true`), which used to downgrade every realtime stretch to resample — so with SYNC
+    // on, +12 semitones played the vocal twice as fast (half the duration). Only channels the host's sampler
+    // actually plays are downgraded now; the engine's own channels keep their pitch-preserving stretch.
+    // A 1 s 440 Hz sine, SYNC-fitted to 4 beats (1.846 s at 130 BPM): at +12 it must sound 880 Hz for the
+    // whole 1.846 s, not 0.923 s.
+    #[test]
+    fn sync_pitch_keeps_duration_with_a_host_library() {
+        use os_model::{Clip, ClipSource, stretch_mode};
+        let wav = Sines::new("sync-pitch", &[(440.0, 1.0)]);
+        let mut p = song(vec![], vec![Clip::new(0, 384, 0, ClipSource::Channel(0))]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = wav.path();
+        p.channels[0].sound.stretch = [((4.0 * 192.0) as f32).to_bits(), 0, 0, stretch_mode::STRETCH as u32];
+        let mut lib = SampleLibrary::new(None);
+        lib.resample_stretches = true;
+        let out = Engine::new(&p, &mut lib, 48000, PlayMode::Song).render_all(480);
+        let f = hz(&left(&out, 48000.0, 0.1, 0.9), 48000.0);
+        assert!((f - 440.0).abs() < 4.0, "pitch 0: {f} Hz");
+        assert!(rms(&left(&out, 48000.0, 1.5, 1.8)) > 0.1, "pitch 0: still playing at 1.5 s");
+        assert!(rms(&left(&out, 48000.0, 2.0, 2.2)) < 0.01, "pitch 0: over after 1.846 s");
+        // The same clip at +12 semitones: the pitch moves, the duration does not.
+        p.channels[0].pitch_cents = 1200;
+        let mut lib = SampleLibrary::new(None);
+        lib.resample_stretches = true;
+        let out = Engine::new(&p, &mut lib, 48000, PlayMode::Song).render_all(480);
+        let f = hz(&left(&out, 48000.0, 0.1, 0.9), 48000.0);
+        assert!((f - 880.0).abs() < 4.0, "+12: {f} Hz");
+        assert!(rms(&left(&out, 48000.0, 1.5, 1.8)) > 0.1, "+12: still playing at 1.5 s, SYNC holds the duration");
+        assert!(rms(&left(&out, 48000.0, 2.0, 2.2)) < 0.01, "+12: over after 1.846 s");
+        // SYNC off (plain resample): the old behaviour stays — the pitch moves the rate, so +12 halves it.
+        p.channels[0].sound.stretch = [0, 0, 0, stretch_mode::RESAMPLE as u32];
+        let mut lib = SampleLibrary::new(None);
+        lib.resample_stretches = true;
+        let out = Engine::new(&p, &mut lib, 48000, PlayMode::Song).render_all(480);
+        let f = hz(&left(&out, 48000.0, 0.1, 0.4), 48000.0);
+        assert!((f - 880.0).abs() < 4.0, "resample +12: {f} Hz");
+        assert!(rms(&left(&out, 48000.0, 0.6, 0.8)) < 0.01, "resample +12: over after half a second");
+    }
+
+    // v0.13.31: a pitch edit reaches a ringing SYNC voice live, as FL Studio Mobile's panel does — the vocal
+    // does not wait for the next trigger. A 2 s 440 Hz sine, SYNC-fitted to 8 beats (3.69 s at 130 BPM):
+    // render a beat at pitch 0, rebuild at +12 semitones and carry the voice over — the same pass now sounds
+    // 880 Hz and still runs to its 3.69 s end.
+    #[test]
+    fn sync_pitch_reaches_a_ringing_voice_live() {
+        use os_model::{Clip, ClipSource, stretch_mode};
+        let wav = Sines::new("sync-live", &[(440.0, 2.0)]);
+        let mut p = song(vec![], vec![Clip::new(0, 768, 0, ClipSource::Channel(0))]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = wav.path();
+        p.channels[0].sound.stretch = [((8.0 * 192.0) as f32).to_bits(), 0, 0, stretch_mode::STRETCH as u32];
+        let mut lib = SampleLibrary::new(None);
+        lib.resample_stretches = true;
+        let mut e = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
+        let mut out = Vec::new();
+        e.render_ticks(96, &mut out);
+        let f = hz(&left(&out, 48000.0, 0.1, 0.4), 48000.0);
+        assert!((f - 440.0).abs() < 4.0, "before the edit: {f} Hz");
+        p.channels[0].pitch_cents = 1200;
+        let mut e2 = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
+        e2.continue_from(&mut e, &mut lib);
+        e2.render_ticks(96 * 7, &mut out);
+        let f = hz(&left(&out, 48000.0, 0.6, 1.0), 48000.0);
+        assert!((f - 880.0).abs() < 4.0, "after the edit, same pass: {f} Hz");
+        assert!(rms(&left(&out, 48000.0, 3.4, 3.6)) > 0.1, "the pass still runs to its 3.69 s end");
+        assert!(rms(&left(&out, 48000.0, 3.8, 4.0)) < 0.01, "and no longer");
     }
 
     // spec: audio/time-stretch.md "Trims"
@@ -7887,7 +8005,7 @@ mod tests {
         p2.tempo = Some(90.0);
         let mut e2 = Engine::new(&p2, &mut lib, 48000, PlayMode::Pattern(1));
         e2.clear_schedule();
-        e2.continue_from(&mut e);
+        e2.continue_from(&mut e, &mut lib);
         let mut rest = vec![0.0; 2 * 2000];
         e2.process(&mut rest);
         assert!(rest.iter().any(|&s| s != 0.0));

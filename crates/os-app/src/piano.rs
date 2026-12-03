@@ -441,13 +441,18 @@ pub fn note_resize_badge(pill: &Rect) -> Rect {
 /// past it) is what makes the grab stick — a finger aiming at the pill lands
 /// somewhere in the note's end band far more often than exactly on the 10 px pill,
 /// and a press there used to fall through to the body (a move) or the empty grid
-/// (a new note), which is how a handle drag turned into paint.
-pub fn note_resize_hit(g: &Geom, n: &Note) -> Option<Rect> {
+/// (a new note), which is how a handle drag turned into paint. Select is the
+/// handle-manipulation mode (v0.13.31, user 2026-12-03 20:45 WIB): its band is
+/// 30 px in from the end, ~40 px wide in all, so the handle is easy to grab.
+pub fn note_resize_hit(g: &Geom, n: &Note, select: bool) -> Option<Rect> {
     let nr = g.note_rect(n)?;
     let pill = note_resize_pill(g, n)?;
     let badge = note_resize_badge(&pill);
-    let band = Rect::new(nr.right() - 14.0, nr.y, 24.0, nr.h);
-    Some(pill.outset(NOTE_RESIZE_HIT_OUTSET).union(&badge.outset(5.0)).union(&band))
+    let (pill_out, badge_out, band_in): (f32, f32, f32) = if select { (16.0, 8.0, 30.0) } else { (NOTE_RESIZE_HIT_OUTSET, 5.0, 14.0) };
+    // The band must not swallow a short note whole: never past 60% of the note, so the body stays grabbable.
+    let band_in = band_in.min(nr.w * 0.6);
+    let band = Rect::new(nr.right() - band_in, nr.y, band_in + 10.0, nr.h);
+    Some(pill.outset(pill_out).union(&badge.outset(badge_out)).union(&band))
 }
 
 /// Where the current pattern plays in the song: each clip of it that sounds (not muted, on a track that is on), as
@@ -1314,7 +1319,7 @@ mod tests {
         assert!((8.0..=16.0).contains(&pill.h), "pill height clamped");
         let badge = note_resize_badge(&pill);
         assert_eq!(badge.cy(), pill.bottom() + 7.0, "under the pill");
-        let hit = note_resize_hit(&g, &n).expect("a hit zone");
+        let hit = note_resize_hit(&g, &n, false).expect("a hit zone");
         assert!(hit.w >= 20.0, "fat enough for a finger: {}", hit.w);
         assert!(hit.contains(pill.cx(), pill.cy()), "the pill is grabbed");
         assert!(hit.contains(badge.cx(), badge.cy()), "the badge is grabbed too");
@@ -1357,7 +1362,7 @@ mod tests {
         let pos = old.position();
         add_note(&mut a.state, 4, 96, 72); // beat 2, ahead of the playhead
         let mut e = os_engine::Engine::new(&a.state.project, &mut lib, 48000, mode);
-        e.continue_from(&mut old);
+        e.continue_from(&mut old, &mut lib);
         assert_eq!(e.position(), pos);
         let mut keys = Vec::new();
         for _ in 0..20 {
@@ -1418,7 +1423,7 @@ mod tests {
                 }
             }
             let mut e = os_engine::Engine::new(&a.state.project, &mut lib, 48000, mode);
-            e.continue_from(&mut old);
+            e.continue_from(&mut old, &mut lib);
             // The rest of the tick already rendered, then the ramp down: a mixer gain moves at most 0.001 per sample at
             // 44.1 kHz (about 1000 samples from unity to silence; spec: audio/mixer.md "Gains ramp").
             for _ in 0..3 {
@@ -1446,7 +1451,7 @@ mod tests {
         let (tick, frame) = (old.tick_position(), old.position());
         a.state.project.tempo = Some(65.0);
         let mut e = os_engine::Engine::new(&a.state.project, &mut lib, 48000, mode);
-        e.continue_from(&mut old);
+        e.continue_from(&mut old, &mut lib);
         assert_eq!((e.tick_position(), e.position()), (tick, frame), "same tick, same frame");
         // Past the tick already rendered, ticks are 48000 * 60 / (65 * 96) = 461.5 frames long.
         e.process(&mut buf);

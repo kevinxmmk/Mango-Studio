@@ -1399,7 +1399,7 @@ fn audio_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, latest: Arc<Mutex<Option
             e.clear_schedule();
         }
         let old = s.engine.lock().map(|mut slot| {
-            e.continue_from(&mut slot);
+            e.continue_from(&mut slot, library);
             std::mem::replace(&mut *slot, e)
         });
         drop(old); // freed after the audio callback has the new engine

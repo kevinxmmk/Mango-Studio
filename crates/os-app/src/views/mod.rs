@@ -502,10 +502,6 @@ pub const PICK_BAR_HINT: &str = "Drag to scroll - right-drag resizes the preview
 /// A scroll bar over `track`: thumb sized `view / total`, positioned by `pos` (content pixels).
 /// Registers the bar for dragging (see `App::scrollbar_press`).
 pub fn scrollbar(ui: &mut Ui, track: Rect, vertical: bool, pos: f32, view: f32, total: f32, target: Scroll) {
-    let len = if vertical { track.h } else { track.w };
-    let total = total.max(view).max(1.0);
-    let max = (total - view).max(0.0);
-    let (_, thumb) = os_ui::kit::thumb(len, pos, view, total);
     let hint = match target {
         Scroll::PianoX | Scroll::PlaylistX => "Drag to scroll - right-drag: left/right scrolls, up/down zooms",
         Scroll::PlPick => PICK_BAR_HINT,
@@ -515,6 +511,20 @@ pub fn scrollbar(ui: &mut Ui, track: Rect, vertical: bool, pos: f32, view: f32, 
     let hov = ui.hit(track, act.clone(), hint);
     let st = kit::State::new(hov, ui.down(track, &act), false);
     kit::scrollbar(ui.c, ui.t, track, vertical, pos, view, total, st);
+    register_bar(ui, track, vertical, pos, view, total, target);
+}
+
+/// Register a scroll axis's geometry for `scroll_set`'s clamp, without painting a bar or giving it
+/// a hit: the piano roll's and the playlist's bars are gone (v0.13.31 — the user asked for them
+/// removed, scroll by finger drag instead), but their axes still need their `max`, or `scroll_set`
+/// would clamp against `f32::MAX` and the view could scroll anywhere. The track's length only
+/// sizes the thumb; the bar is never dragged (no hit), so a dummy position is fine as long as the
+/// length is the old track's.
+pub fn register_bar(ui: &mut Ui, track: Rect, vertical: bool, pos: f32, view: f32, total: f32, target: Scroll) {
+    let len = if vertical { track.h } else { track.w };
+    let total = total.max(view).max(1.0);
+    let max = (total - view).max(0.0);
+    let (_, thumb) = os_ui::kit::thumb(len, pos, view, total);
     ui.bars.push(Bar { target, track, vertical, max, view, thumb });
 }
 

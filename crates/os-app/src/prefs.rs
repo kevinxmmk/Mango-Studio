@@ -1088,7 +1088,7 @@ main_gui_scaling = 200%
     /// lose their arrow buttons; the time rulers grow by the room freed above them, the grids by the room at the side.
     #[test]
     fn small_scrollbars_in_editors() {
-        use crate::app::{Scroll, Win};
+        use crate::app::Win;
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut seen = Vec::new();
         for on in [false, true] {
@@ -1097,25 +1097,24 @@ main_gui_scaling = 200%
             let mut measure = |app: &mut App, win: Win| {
                 app.state.z = vec![win];
                 app.paint(&mut c, None);
-                let bar = |t: Scroll| app.bars.iter().find(|b| b.target == t).map(|b| b.track).unwrap_or_else(|| panic!("{t:?} bar"));
-                let arrows = app.hits.iter().filter(|h| matches!(h.action, Action::ScrollStep(..) | Action::PitchStep(_))).count();
+                // The scroll-bar arrows only: the pitch step buttons are not scroll bars.
+                let arrows = app.hits.iter().filter(|h| matches!(h.action, Action::ScrollStep(..))).count();
                 let ruler = |a: Action| hit_rect(app, &a);
                 match win {
-                    Win::PianoRoll => (bar(Scroll::PianoX).h, bar(Scroll::PianoY).w, arrows, ruler(Action::PianoRuler), app.piano_grid.expect("grid")),
-                    _ => (bar(Scroll::PlaylistX).h, bar(Scroll::PlaylistY).w, arrows, ruler(Action::PlRuler), app.pl_grid().expect("grid")),
+                    Win::PianoRoll => (arrows, ruler(Action::PianoRuler), app.piano_grid.expect("grid")),
+                    _ => (arrows, ruler(Action::PlRuler), app.pl_grid().expect("grid")),
                 }
             };
             seen.push((measure(&mut app, Win::PianoRoll), measure(&mut app, Win::Playlist)));
         }
         let ((piano, playlist), (piano_small, playlist_small)) = (seen[0], seen[1]);
-        assert_eq!((piano.0, piano.1, playlist.0, playlist.1), (22.0, 20.0, 18.0, 18.0), "off: as before");
-        assert_eq!((piano_small.0, piano_small.1, playlist_small.0, playlist_small.1), (11.0, 10.0, 9.0, 10.0), "on: thin");
-        assert_eq!((piano.2 > 0, playlist.2), (true, 0), "arrow buttons: the piano roll's");
-        assert_eq!((piano_small.2, playlist_small.2), (0, 0), "on: no arrow buttons");
-        // The rulers end where they did and start higher; the grids keep their top and widen.
-        for ((r0, g0), (r1, g1), freed_h, freed_w) in [((piano.3, piano.4), (piano_small.3, piano_small.4), 11.0, 10.0), ((playlist.3, playlist.4), (playlist_small.3, playlist_small.4), 9.0, 8.0)] {
-            assert_eq!((r1.bottom(), r1.h), (r0.bottom(), r0.h + freed_h), "ruler");
-            assert_eq!((g1.x, g1.y, g1.h, g1.w), (g0.x, g0.y, g0.h, g0.w + freed_w), "grid");
+        // The bars are gone (v0.13.31), so the setting frees nothing anymore: no scroll-bar
+        // arrows either way, and the rulers and grids sit exactly where they did.
+        assert_eq!((piano.0, playlist.0), (0, 0), "no scroll-bar arrows: the bars are gone");
+        assert_eq!((piano_small.0, playlist_small.0), (0, 0), "on: still none");
+        for ((r0, g0), (r1, g1)) in [((piano.1, piano.2), (piano_small.1, piano_small.2)), ((playlist.1, playlist.2), (playlist_small.1, playlist_small.2))] {
+            assert_eq!((r1.bottom(), r1.h), (r0.bottom(), r0.h), "ruler");
+            assert_eq!((g1.x, g1.y, g1.h, g1.w), (g0.x, g0.y, g0.h, g0.w), "grid");
         }
         set_check(&SMALL_SCROLLBARS, false);
     }

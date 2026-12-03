@@ -60,25 +60,29 @@ pub struct Layout {
 ///
 /// The overview (the horizontal scroll bar) is 22 px tall and the vertical scroll bar's column 22 px wide; with
 /// "Small scrollbars in editors" 11 and 12 px (about half, as FL's playlist measured; spec: ui/settings-choices.md
-/// "Miscellaneous"), the room going to the ruler and the grid.
+/// "Miscellaneous"), the room going to the ruler and the grid. The bars themselves are gone (v0.13.31 — the user
+/// asked for them removed, scroll by finger drag instead): `overview` is only the horizontal axis's registration
+/// track now (see `register_bar` in paint), and `vscroll` is the event panel's pitch column.
 pub fn layout(r: Rect, split: crate::piano_split::Split) -> Layout {
     use crate::piano_split::BAND;
     let (hbar, vcol) = if super::small_scrollbars() { (11.0, 12.0) } else { (22.0, 22.0) };
     let bottom = r.bottom();
     let gx = r.x + 73.0;
-    let gr = r.right() - vcol - 1.0;
+    // The grid runs to the window's right edge; `pr` keeps the old right edge for the event panel.
+    let gr = r.right() - 1.0;
+    let pr = r.right() - vcol - 1.0;
     let gy = r.y + 64.0;
     let split = gy + split.grid_h(bottom - gy - BAND);
     Layout {
         tab: Rect::new(r.x, r.y + 23.0, 71.0, 41.0),
-        overview: Rect::new(r.x + 72.0, r.y + 23.0, gr - r.x - 72.0 + 2.0, hbar),
-        ruler: Rect::new(r.x + 72.0, r.y + 23.0 + hbar, gr - r.x - 72.0 + 2.0, 41.0 - hbar),
+        overview: Rect::new(r.x + 72.0, r.y + 23.0, pr - r.x - 72.0 + 2.0, hbar),
+        ruler: Rect::new(r.x + 72.0, r.y + 23.0, gr - r.x - 72.0 + 2.0, 41.0),
         keys: Rect::new(r.x, gy, 71.0, split - gy),
         grid: Rect::new(gx, gy, gr - gx, split - gy),
-        vscroll: Rect::new(gr + 1.0, r.y + 23.0, r.right() - gr - 1.0, split - r.y - 23.0),
+        vscroll: Rect::new(r.right() - vcol, split + BAND, vcol - 1.0, bottom - split - BAND),
         splitter: Rect::new(r.x, split, r.w, BAND),
         label: Rect::new(r.x, split + BAND, 71.0, bottom - split - BAND),
-        panel: Rect::new(gx, split + BAND, gr - gx, bottom - split - BAND),
+        panel: Rect::new(gx, split + BAND, pr - gx, bottom - split - BAND),
     }
 }
 
@@ -149,7 +153,12 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     ui.off(tab, "Note color");
     ui.veil(tab, t.window_title);
 
-    overview(ui, s, &l, &g, notes, ch);
+    // The horizontal axis's registration only: the overview bar (and its mini-map) is gone (v0.13.31),
+    // but `scroll_set` clamps PianoX against this bar's `max` — see `register_bar`.
+    let view = l.grid.w / g.ppt;
+    let len = piano::pattern_length(s, s.pattern) as f32;
+    let span = s.piano.bar_span.unwrap_or(len.max(g.scroll_x + view) + view / 2.0);
+    super::register_bar(ui, l.overview, false, g.scroll_x * g.ppt, l.grid.w, span * g.ppt, Scroll::PianoX);
     // A time-signature marker shows its signature (spec: ui/pattern-time-signature.md §2).
     let markers: Vec<(u32, String)> =
         s.project.pattern(s.pattern).map_or(&[][..], |p| &p.markers).iter().map(|m| (m.position, super::playlist::marker_label(m))).collect();
@@ -310,7 +319,7 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
             ui.c.fill_rect(Rect::new(x0, cy - 0.75, x1 - x0, 1.5), arrow);
             ui.c.fill_polygon(&[(x0, cy), (x0 + 3.0, cy - 2.5), (x0 + 3.0, cy + 2.5)], arrow);
             ui.c.fill_polygon(&[(x1, cy), (x1 - 3.0, cy - 2.5), (x1 - 3.0, cy + 2.5)], arrow);
-            if let Some(hit) = piano::note_resize_hit(&g, n) {
+            if let Some(hit) = piano::note_resize_hit(&g, n, matches!(s.piano.tool, Tool::Select)) {
                 let vis = hit.intersect(&l.grid);
                 if !vis.is_empty() {
                     ui.hit(vis, Action::PianoNoteHandle(i), "Drag to resize the note");
@@ -362,50 +371,16 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     }
     ui.c.pop_clip();
 
-    // Vertical scroll bar: arrow buttons at its ends; small scroll bars have none and run along the grid.
-    ui.c.fill_rect(Rect::new(l.vscroll.x, l.ruler.y, l.vscroll.w, l.grid.bottom() - l.ruler.y), t.scrollbar);
-    let track = if super::small_scrollbars() {
-        Rect::new(l.vscroll.x + 1.0, l.grid.y, l.vscroll.w - 2.0, l.grid.h)
-    } else {
-        let up = Rect::new(l.vscroll.x, l.grid.y - 19.0, l.vscroll.w, 19.0);
-        let down = Rect::new(l.vscroll.x, l.grid.bottom() - 19.0, l.vscroll.w, 19.0);
-        arrow_button(ui, up, 2, Scroll::PianoY);
-        arrow_button(ui, down, 3, Scroll::PianoY);
-        Rect::new(l.vscroll.x + 1.0, up.bottom(), l.vscroll.w - 2.0, (down.y - up.bottom()).max(0.0))
-    };
-    super::scrollbar(ui, track, true, s.piano.scroll_y, l.grid.h, (TOP_KEY + 1) as f32 * g.row, Scroll::PianoY);
+    // The vertical scroll bar is gone too (v0.13.31): the grid runs into its old column, and only the
+    // axis's registration remains, so `scroll_set` still clamps PianoY. The track is a dummy at the
+    // grid's right edge, the right length; it is never hit or painted.
+    super::register_bar(ui, Rect::new(l.grid.right() - 22.0, l.grid.y, 22.0, l.grid.h), true, s.piano.scroll_y, l.grid.h, (TOP_KEY + 1) as f32 * g.row, Scroll::PianoY);
 
     velocity_panel(ui, s, &l, &g, notes, ch, &sel);
     if s.lane_menu {
         ui.scaled(super::popup_scale(ui.c.scale), |ui, k| lane_menu(ui, s, &l, k));
     }
     resize_zones(ui, s, Win::PianoRoll, outer);
-}
-
-/// Scroll arrow button (§1a): raised face with a 1 px dark rim and a chevron pointing `dir`
-/// (0 left, 1 right, 2 up, 3 down); a click steps `target` that way.
-fn arrow_button(ui: &mut Ui, b: Rect, dir: u8, target: Scroll) {
-    use os_ui::kit::{self, Dir};
-    let (d, step) = match dir {
-        0 => (Dir::Left, -1),
-        1 => (Dir::Right, 1),
-        2 => (Dir::Up, -1),
-        _ => (Dir::Down, 1),
-    };
-    let act = Action::ScrollStep(target, step);
-    let hov = ui.hit(b, act.clone(), "Scroll");
-    let st = kit::State::new(hov, ui.down(b, &act), false);
-    kit::scroll_arrow_button(ui.c, ui.t, b, d, st);
-}
-
-/// The square button with a dot above the vertical scroll bar (§1a): not available yet, greyed out.
-fn corner_button(ui: &mut Ui, b: Rect) {
-    use os_ui::kit;
-    ui.off(b, "Piano roll view options");
-    kit::flat_button(ui.c, ui.t, b, kit::State::NORMAL.with_disabled(true));
-    let (cx, cy) = ((b.x + b.w / 2.0).round(), (b.y + b.h / 2.0).round());
-    ui.c.fill_rect(Rect::new(cx - 2.0, cy - 2.0, 3.0, 3.0), ui.t.s(0x000000));
-    ui.veil(b, ui.t.scrollbar);
 }
 
 /// Toolbar icons in the title bar (§2): the editing tools and undo; the menus and helpers that are not available yet
@@ -467,33 +442,6 @@ fn toolbar(ui: &mut Ui, s: &State, r: Rect, shift: f32) {
         icons::draw(ui.c, icon, b, c);
     }
     icons::draw(ui.c, Icon::Speaker, Rect::new(ox + 547.0, r.y + 4.0, 15.0, 15.0), t.text);
-}
-
-fn overview(ui: &mut Ui, s: &State, l: &Layout, g: &Geom, notes: &[Note], ch: Option<u16>) {
-    let t = ui.t;
-    let o = l.overview;
-    // Horizontal scroll bar over the pattern plus room to scroll on (half a screen past the
-    // pattern or the current view).
-    let view = l.grid.w / g.ppt;
-    let len = piano::pattern_length(s, s.pattern) as f32;
-    let span = s.piano.bar_span.unwrap_or(len.max(g.scroll_x + view) + view / 2.0);
-    // Scroll arrows at both ends (§1a); the bar runs between them (small scroll bars: no arrows).
-    let arrow = if super::small_scrollbars() { 0.0 } else { 19.0 };
-    if arrow > 0.0 {
-        arrow_button(ui, Rect::new(o.x, o.y, arrow, o.h), 0, Scroll::PianoX);
-        arrow_button(ui, Rect::new(l.grid.right() - arrow, o.y, arrow, o.h), 1, Scroll::PianoX);
-    }
-    corner_button(ui, Rect::new(l.vscroll.x, o.y, l.vscroll.w, o.h));
-    let track = Rect::new(o.x + arrow, o.y, (l.grid.right() - o.x - 2.0 * arrow).max(0.0), o.h);
-    super::scrollbar(ui, track, false, g.scroll_x * g.ppt, l.grid.w, span * g.ppt, Scroll::PianoX);
-    // Mini-map: one dash per note of the channel.
-    let dash = t.note_top.mix(t.note_bottom, 0.5);
-    for n in notes.iter().filter(|n| Some(n.channel) == ch) {
-        let x = o.x + n.position as f32 / span * o.w;
-        let w = (piano::shown_len(s, n) as f32 / span * o.w).max(1.0);
-        let y = o.y + 3.0 + (1.0 - f32::from(n.key) / TOP_KEY as f32) * (o.h - 7.0);
-        ui.c.fill_rect(Rect::new(x, y.round(), w, 1.0), dash);
-    }
 }
 
 fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u32, markers: &[(u32, String)]) {

@@ -40,6 +40,9 @@ pub const EDGE: f32 = 6.0;
 /// touch press gets 16 px in from each end of the clip (the bar's resize
 /// handles are painted there). The mouse keeps `EDGE`.
 pub const TOUCH_EDGE: f32 = 16.0;
+/// Select is the handle-manipulation mode (v0.13.31, user 2026-12-03 20:45 WIB): a touch press in Select gets
+/// 24 px in from each end, so the loop/resize handles are easy to grab.
+pub const SELECT_EDGE: f32 = 24.0;
 /// Number of tracks (flp playlist.md).
 pub const TRACKS: u16 = 500;
 
@@ -1989,11 +1992,24 @@ pub fn stretch_clip(s: &mut State, i: usize, orig: &Clip, pos: u32, len: u32) ->
     let Some(&(_, base)) = s.playlist.stretch_base.iter().find(|b| b.0 == ch) else { return false };
     // Up to Lemon Sampler's longest TIME.
     let beats = (base * f64::from(len) / f64::from(orig.length.max(1))).clamp(1.0 / 192.0, 4096.0);
+    // A looped clip repeats its sample once per stretch cycle (the engine's `cycle`), so the cycle must land on the
+    // beat grid or every pass after the first starts off-beat (v0.13.31: a 2-bar loop stretched 6→8 bars had a
+    // 10.67-beat cycle, and the hi-hat fell off the beat from the second pass). Quantize the cycle to whole beats
+    // and the clip to a whole number of cycles — the end moves by at most half a cycle from the drag point. Only
+    // for an untrimmed windowed clip, where the cycle is the stretch time itself; a clip that does not loop (the
+    // stretched sample is longer than the clip) keeps its plain stretch.
+    let ppq = f64::from(ppq(s));
+    let (beats, len) = if orig.window.is_some_and(|w| w.0 <= 0.0) && beats < f64::from(len) / ppq {
+        let cycle = beats.round().max(1.0);
+        let n = (f64::from(len) / ppq / cycle).round().max(1.0);
+        (cycle, (n * cycle * ppq).round().max(1.0) as u32)
+    } else {
+        // The length that time allows (clamped), the window unchanged.
+        (beats, (f64::from(orig.length) * beats / base).round().max(1.0) as u32)
+    };
     if let Some(c) = s.project.channels.iter_mut().find(|c| c.index == ch) {
         c.sound.set_stretch_time(beats);
     }
-    // The length that time allows (clamped), the window unchanged.
-    let len = (f64::from(orig.length) * beats / base).round().max(1.0) as u32;
     let end = orig.position + orig.length;
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
         c.length = len;
@@ -3463,6 +3479,19 @@ pub fn stretch_handle_rect(r: &Rect) -> Option<Rect> {
     Some(Rect::new(r.right() - 16.0, r.bottom() - 4.0, 32.0, 24.0))
 }
 
+/// The stretch handle's press zone: the pill, fattened for a finger, plus the clip's bottom-right corner band.
+/// A press here starts a stretch drag, never a move or a paint. Select is the handle-manipulation mode
+/// (v0.13.31, user 2026-12-03 20:45 WIB): its zone is ~60 px wide, so a finger lands on the handle.
+pub fn stretch_handle_hit_rect(r: &Rect, select: bool) -> Option<Rect> {
+    let pill = stretch_handle_rect(r)?;
+    let (pill_out, band) = if select {
+        (14.0, Rect::new(r.right() - 28.0, r.bottom() - 24.0, 40.0, 36.0))
+    } else {
+        (6.0, Rect::new(r.right() - 14.0, r.bottom() - 12.0, 24.0, 22.0))
+    };
+    Some(pill.outset(pill_out).union(&band))
+}
+
 /// The stretch handle's clip: the one selected audio clip, when the press
 /// lands on its ↔ button. The pill straddles the clip's bottom-right corner,
 /// so the press may fall outside the clip's own rect (and `clip_at` misses
@@ -3474,7 +3503,7 @@ fn stretch_handle_hit(s: &State, g: &PGeom, x: f32, y: f32) -> Option<usize> {
         return None;
     }
     let r = g.clip_rect(c);
-    stretch_handle_rect(&r).filter(|hr| hr.contains(x, y)).map(|_| *i)
+    stretch_handle_hit_rect(&r, matches!(s.playlist.tool, PlTool::Select)).filter(|hr| hr.contains(x, y)).map(|_| *i)
 }
 
 /// The stretch bases of `orig`'s audio clips: per channel, the whole sample's
@@ -3507,8 +3536,13 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     let alt = app.alt;
     // A finger grabs a clip's edge from further in than a mouse does (the
     // resize handles are painted there): the edge zone is the touch one for a
-    // touch press, the mouse one otherwise.
-    let ezone = if app.touch_press { TOUCH_EDGE } else { EDGE };
+    // touch press, the mouse one otherwise — wider still in Select, the
+    // handle-manipulation mode (v0.13.31).
+    let ezone = if app.touch_press {
+        if tool == PlTool::Select { SELECT_EDGE } else { TOUCH_EDGE }
+    } else {
+        EDGE
+    };
 
     // Audio clip handles: fades, fade tensions, gain (§9a).
     if let (Some(ci), false) = (hit, right) {
@@ -3748,8 +3782,15 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
             app.play_song_from(t);
         }
         PlTool::Select if hit.is_none() => {
-            s.playlist.sel.clear();
-            app.drag = Some(Drag::Pl(PlDrag::Marquee { x0: x, y0: y, base: Vec::new() }));
+            // A finger's drag on empty grid with nothing selected scrolls the view
+            // (v0.13.31 — the scroll bars are gone, so the finger scrolls instead); with a
+            // selection, or the mouse, it marquees as before.
+            if app.touch_press && s.playlist.sel.is_empty() {
+                app.start_scroll_drag(&[crate::app::Scroll::PlaylistX, crate::app::Scroll::PlaylistY]);
+            } else {
+                s.playlist.sel.clear();
+                app.drag = Some(Drag::Pl(PlDrag::Marquee { x0: x, y0: y, base: Vec::new() }));
+            }
         }
         PlTool::Draw | PlTool::Paint | PlTool::Select => match hit {
             // Right-Shift+drag on empty grid with Draw / Paint: a quick slice line, as the Slice tool (§3).
@@ -3807,7 +3848,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 // along (the handle only paints for a single selection).
                 if s.playlist.sel.as_slice() == [i]
                     && source_kind(s, c.source) == PickKind::Audio
-                    && stretch_handle_rect(&r).is_some_and(|hr| hr.contains(x, y))
+                    && stretch_handle_hit_rect(&r, matches!(tool, PlTool::Select)).is_some_and(|hr| hr.contains(x, y))
                 {
                     let orig = vec![(i, c)];
                     s.playlist.stretch_base = stretch_bases(s, &orig);
@@ -4173,9 +4214,6 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
     match (moved, before) {
         (Some(idx), Some(mut dirty)) => {
             dirty.extend(rects(&app.state, &idx));
-            if !handle {
-                dirty.push(crate::views::playlist::overview_rect(&app.state, grid).outset(1.0));
-            }
             for r in dirty {
                 app.damage_rect(r);
             }

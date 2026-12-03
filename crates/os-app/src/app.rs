@@ -7223,8 +7223,51 @@ impl App {
             Some(Action::PlaylistArea) => &[Scroll::PlaylistX, Scroll::PlaylistY],
             _ => return,
         };
+        self.start_scroll_drag(targets);
+    }
+
+    /// Start a grab-scroll drag of `targets` from the mouse: the content follows the finger
+    /// (ratio -1.0, as the middle button's grab-scroll). The middle button and a touch drag on
+    /// empty grid in Select mode share this (v0.13.31 — the scroll bars are gone, so the finger
+    /// scrolls instead).
+    pub fn start_scroll_drag(&mut self, targets: &[Scroll]) {
+        let (x, y) = self.mouse;
         let axes = targets.iter().map(|&t| (t, matches!(t, Scroll::PianoY | Scroll::PlaylistY), self.scroll_get(t), -1.0)).collect();
         self.drag = Some(Drag::Scroll { m0: (x, y), axes });
+    }
+
+    /// Two-finger pan (v0.13.31): move the view under the fingers' midpoint by (`dx`, `dy`)
+    /// logical px — the content follows the fingers, as a grab-scroll does. The target is the
+    /// window under the midpoint, with the middle button's axes.
+    pub fn pan_by(&mut self, dx: f32, dy: f32, x: f32, y: f32) {
+        if crate::typein::is_open(&self.state) || crate::remote::is_open(&self.state) || self.modal_open() {
+            return;
+        }
+        self.mouse = (x, y);
+        let action = self.top_hit(x, y).map(|h| h.action.clone());
+        let targets: &[Scroll] = match action {
+            Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_)) => &[Scroll::PianoX, Scroll::PianoY],
+            Some(Action::PianoKeys) => &[Scroll::PianoY],
+            Some(Action::PianoVelocity) => &[Scroll::PianoX],
+            Some(Action::PlaylistArea) => &[Scroll::PlaylistX, Scroll::PlaylistY],
+            _ => return,
+        };
+        for &t in targets {
+            let d = if matches!(t, Scroll::PianoY | Scroll::PlaylistY) { dy } else { dx };
+            let v = self.scroll_get(t) - d;
+            if matches!(t, Scroll::PlaylistX | Scroll::PlaylistY) {
+                // In whole steps the drawn pixels can move by (`playlist_scrolled`).
+                let before = self.state.playlist_scroll;
+                let cur = self.scroll_get(t);
+                let v = blit_step(self.px_scale).map_or(v, |q| cur + ((v - cur) / q).round() * q);
+                self.scroll_set(t, v);
+                self.playlist_scrolled(before);
+            } else {
+                self.scroll_set(t, v);
+                self.damage_scroll(t);
+            }
+        }
+        self.invalidate();
     }
 
     /// Right button: delete notes in the piano roll (spec: ui/piano-roll.md §8); right-drag on
@@ -7243,24 +7286,23 @@ impl App {
         self.smooth.stop();
         let (x, y) = self.mouse;
         let mut action = self.top_hit(x, y).map(|h| h.action.clone());
-        // A touch long-press takes back what its own press did first: the press already ran the
-        // tool — the Draw tool painted a clip / drew a note — and the hold must not leave it
-        // behind. Only the press's own step goes (the undo depth grew since the press); anything
-        // else stays. The hit list is stale where that step went, so a piano hit is re-derived
-        // from the model.
+        // A touch long-press takes back what its own press made: the press already ran the tool, and the
+        // hold must not leave a click-and-hold copy behind. With an empty clipboard a hold on empty grid
+        // opens no menu at all (user refinement 2026-12-02 17:48 WIB); with something copied the hold is
+        // still a paste: the paint goes, the empty grid's Paste menu opens instead. The hit list is stale
+        // where that step went, so a piano hit is re-derived from the model. The undo is unconditional
+        // here on purpose (v0.13.31): a long-press only ever fires for a press that never left the still
+        // zone — `HOLD_STILL_PX` (touch_mouse.rs) clears the hold once the finger drifts past 22 physical
+        // px, so a deliberate drag never reaches this code and its move is never undone. What does reach
+        // it is a hold whose wobble moved something by accident (a 20 px wobble moves a playlist clip a
+        // whole beat at a coarse zoom) or a click-and-hold clone, and both must go back.
         if touch_right {
             if let Some((a, done)) = self.touch_press_mark.take() {
                 if matches!(a, Action::PlaylistArea | Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_))
                     && self.state.history.done() > done
                 {
-                    // The press's own step goes, unconditionally (v0.13.13). The v0.13.17
-                    // exception — spare the step when the press painted the hold's target
-                    // clip — is gone: a touch press on empty grid paints nothing until the
-                    // finger actually drags (tap-vs-drag), so a hold on empty grid never
-                    // has a painted clip to protect; with an empty clipboard it opens no
-                    // menu at all (user refinement 2026-12-02 17:48 WIB). With something
-                    // copied the hold is still a paste: the paint goes, the empty grid's
-                    // Paste menu opens instead.
+                    // The press's own step goes: the clone renamed that snapshot to its history name
+                    // ("Piano roll clone note", "Playlist clone clip"), so one undo takes press and copy.
                     crate::history::undo(&mut self.state);
                     if let Some(Action::PianoNoteHandle(i)) = action {
                         // The handle hangs off its note's end, so the press may sit
@@ -7274,6 +7316,8 @@ impl App {
                     }
                 }
             }
+        } else {
+            self.touch_press_mark.take();
         }
         if self.state.menu_open.is_some() {
             self.state.menu_open = None;
@@ -9122,6 +9166,13 @@ impl App {
                     return;
                 }
                 Tool::Select if note.is_none() => {
+                    // A finger's drag on empty grid with nothing selected scrolls the view
+                    // (v0.13.31 — the scroll bars are gone, so the finger scrolls instead); with a
+                    // selection, or the mouse, it marquees as before.
+                    if self.touch_press && s.piano.selection(s.pattern, Some(ch)).is_empty() {
+                        self.start_scroll_drag(&[Scroll::PianoX, Scroll::PianoY]);
+                        return;
+                    }
                     let base = if self.ctrl { s.piano.selection(s.pattern, Some(ch)) } else { Vec::new() };
                     s.piano.select(s.pattern, ch, base.clone());
                     self.drag = Some(Drag::Marquee { x0: x, y0: y, base });
@@ -9193,7 +9244,8 @@ impl App {
                 // one; an unselected note keeps the old end zone as its fallback.
                 let on_handle = matches!(*a, Action::PianoNoteHandle(_))
                     || selected
-                        && crate::piano::note_resize_hit(&g, &n).is_some_and(|hr| hr.contains(x, y));
+                        && crate::piano::note_resize_hit(&g, &n, matches!(tool, Tool::Select))
+                            .is_some_and(|hr| hr.contains(x, y));
                 self.drag = Some(if on_handle || x >= nr.right() - resize_zone(nr.w) {
                     self.resize_cursor = true;
                     Drag::NoteResize { x0: x, orig }
@@ -14932,14 +14984,14 @@ mod tests {
         app.wheel(0.0, 1.0, false, true);
         assert!(!app.smooth.running(), "a zoom doesn't ease");
         check(&mut app, &mut a, &mut b, "ctrl+wheel zoom");
-        // Drag the horizontal scroll bar.
-        let bar = app.bar(Scroll::PlaylistX).unwrap();
-        app.mouse_move(bar.track.x + 3.0, bar.track.cy());
-        app.mouse_down();
+        // Grab-scroll the grid with the middle button (the horizontal scroll bar is gone,
+        // v0.13.31 — its thumb drag went with it).
+        app.mouse_move(g.cx(), g.cy());
+        app.mouse_down_middle();
         let _ = app.take_damage();
         frame(&mut app, &mut a, None);
-        app.mouse_move(bar.track.x + 60.0, bar.track.cy());
-        check(&mut app, &mut a, &mut b, "scroll bar drag");
+        app.mouse_move(g.cx() + 60.0, g.cy());
+        check(&mut app, &mut a, &mut b, "grab-scroll drag");
         app.mouse_up();
         frame(&mut app, &mut a, None);
         let _ = app.take_damage();
@@ -15188,18 +15240,16 @@ mod tests {
         check(&mut app, &mut a, &mut b, "scroll down while playing", Some(true), true);
         app.show_playback(Shown::default());
         full(&mut app, &mut a);
-        // Dragging the overview's thumb, then grabbing the grid with the middle button.
-        let bar_x = app.bar(Scroll::PlaylistX).unwrap();
-        let pos = app.scroll_get(Scroll::PlaylistX);
-        let thumb_x = bar_x.track.x + pos / bar_x.max * (bar_x.track.w - bar_x.thumb) + bar_x.thumb / 2.0;
-        app.mouse_move(thumb_x, bar_x.track.cy());
-        app.mouse_down();
+        // Grabbing the grid with the middle button (the overview bar is gone, v0.13.31 — its
+        // thumb drag went with it), then grabbing again the other way.
+        app.mouse_move(over_grid.0, over_grid.1);
+        app.mouse_down_middle();
         full(&mut app, &mut a);
         // The shell paints only when `has_damage` says so: every move of these drags must ask for a frame.
         for dx in [37.0, 81.0, 60.0] {
-            app.mouse_move(thumb_x + dx, bar_x.track.cy());
-            assert!(app.has_damage(), "scroll bar drag at {scale}: the move asks for a frame");
-            check(&mut app, &mut a, &mut b, "scroll bar drag", Some(true), true);
+            app.mouse_move(over_grid.0 + dx, over_grid.1);
+            assert!(app.has_damage(), "grab-scroll drag at {scale}: the move asks for a frame");
+            check(&mut app, &mut a, &mut b, "grab-scroll drag", Some(true), true);
         }
         app.mouse_up();
         full(&mut app, &mut a);
@@ -15308,89 +15358,6 @@ mod tests {
         assert_eq!(n, 0, "{what}: differing pixels in x {}..{} y {}..{}", bbox.0, bbox.2, bbox.1, bbox.3);
     }
 
-    /// The ends of the Playlist's and Piano roll's horizontal thumbs zoom (spec: ui/scroll-bars.md §4): the dragged end
-    /// follows the mouse, the other end keeps its time, and the ends show the resize cursor.
-    #[test]
-    fn bar_ends_zoom() {
-        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
-        let mut app = App::new(None);
-        app.state.z = vec![Win::Playlist];
-        frame(&mut app, &mut c, None);
-        let t = Scroll::PlaylistX;
-        let ends = |app: &App, t: Scroll| {
-            let b = app.bar(t).unwrap();
-            let a = b.track.x + b.thumb_at(app.scroll_get(t));
-            (a, a + b.thumb)
-        };
-        // Right end: dragged right it zooms out; the left end stays at the start.
-        let (a0, b0) = ends(&app, t);
-        let (cy, z0) = (app.bar(t).unwrap().track.cy(), app.state.playlist_bar_w);
-        app.mouse_move((a0 + b0) / 2.0, cy);
-        assert_eq!(app.cursor(), Cursor::Default, "the middle of the thumb scrolls");
-        app.mouse_move(b0 - 1.0, cy);
-        assert_eq!(app.cursor(), Cursor::EwResize);
-        assert_eq!(app.hint, BAR_EDGE_HINT);
-        app.mouse_down();
-        app.mouse_move(b0 + 59.0, cy);
-        assert_eq!(app.cursor(), Cursor::EwResize, "kept while dragging");
-        app.mouse_up();
-        frame(&mut app, &mut c, None);
-        let (a1, b1) = ends(&app, t);
-        assert!(app.state.playlist_bar_w < z0, "zoomed out: {} -> {}", z0, app.state.playlist_bar_w);
-        assert_eq!(app.scroll_get(t), 0.0);
-        assert!((a1 - a0).abs() < 0.5 && (b1 - (b0 + 60.0)).abs() < 1.0, "{a0}..{b0} -> {a1}..{b1}");
-        // Left end, scrolled to the middle: dragged right it zooms in; the right end keeps its time.
-        let b = app.bar(t).unwrap();
-        app.scroll_set(t, b.max / 2.0);
-        frame(&mut app, &mut c, None);
-        let (z1, (a2, b2)) = (app.state.playlist_bar_w, ends(&app, t));
-        let stop = (app.scroll_get(t) + b.view) / z1;
-        app.mouse_move(a2 + 1.0, cy);
-        app.mouse_down();
-        app.mouse_move(a2 + 41.0, cy);
-        app.mouse_up();
-        frame(&mut app, &mut c, None);
-        let z2 = app.state.playlist_bar_w;
-        let (a3, b3) = ends(&app, t);
-        assert!(z2 > z1, "zoomed in: {z1} -> {z2}");
-        assert!(((app.scroll_get(t) + b.view) / z2 - stop).abs() < 0.01, "the right end keeps its time");
-        assert!((a3 - (a2 + 40.0)).abs() < 1.0 && (b3 - b2).abs() < 1.0, "{a2}..{b2} -> {a3}..{b3}");
-        // The Piano roll's bar: while an end is dragged it keeps its length, so the end follows the mouse (with the
-        // pattern inside the view the thumb is two thirds of the bar again after the release).
-        app.state.z = vec![Win::PianoRoll];
-        frame(&mut app, &mut c, None);
-        let t = Scroll::PianoX;
-        let (a4, b4) = ends(&app, t);
-        let cy = app.bar(t).unwrap().track.cy();
-        let z4 = app.state.piano.px_per_beat;
-        app.mouse_move(b4 - 1.0, cy);
-        assert_eq!(app.cursor(), Cursor::EwResize);
-        app.mouse_down();
-        app.mouse_move(b4 - 41.0, cy);
-        frame(&mut app, &mut c, None);
-        let (a5, b5) = ends(&app, t);
-        assert!((a5 - a4).abs() < 0.5 && (b5 - (b4 - 40.0)).abs() < 1.0, "{a4}..{b4} -> {a5}..{b5}");
-        app.mouse_up();
-        assert_eq!(app.state.piano.bar_span, None);
-        frame(&mut app, &mut c, None);
-        assert!(app.state.piano.px_per_beat > z4, "zoomed in: {z4} -> {}", app.state.piano.px_per_beat);
-        assert_eq!(app.scroll_get(t), 0.0, "the start stays");
-        // Its left end, scrolled in: the end of the view keeps its time.
-        let b = app.bar(t).unwrap();
-        app.scroll_set(t, b.max / 2.0);
-        frame(&mut app, &mut c, None);
-        let ppb = |app: &App| app.state.piano.px_per_beat;
-        let (z6, (a6, _)) = (ppb(&app), ends(&app, t));
-        let stop = (app.scroll_get(t) + b.view) / z6;
-        app.mouse_move(a6 + 1.0, cy);
-        app.mouse_down();
-        app.mouse_move(a6 - 29.0, cy);
-        app.mouse_up();
-        frame(&mut app, &mut c, None);
-        assert!(ppb(&app) < z6, "zoomed out: {z6} -> {}", ppb(&app));
-        assert!(((app.scroll_get(t) + b.view) / ppb(&app) - stop).abs() < 0.01, "the right end keeps its time");
-    }
-
     /// Ghost notes (Alt+V) are filled as FL draws them: their middle stands out from the empty grid, dimmer than the
     /// channel's own notes, and gone when ghosts are off.
     #[test]
@@ -15425,107 +15392,27 @@ mod tests {
         assert!(light(&c, gx, gy).abs_diff(empty) < 25, "ghosts off");
     }
 
-    /// Scroll bars: left-drag scrolls one axis, right-drag both (piano roll), middle-drag grabs.
+    /// Middle-drag the piano grid: the content follows the mouse (v0.13.31 — the scroll bars are
+    /// gone, so this grab-scroll is the mouse's way to scroll; the thumb drags, bar zooms and
+    /// bar row-resizes this test used to cover went with the bars).
     #[test]
-    fn scrollbar_drags() {
+    fn middle_drag_grab_scrolls_the_piano_grid() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.z = vec![Win::PianoRoll];
         frame(&mut app, &mut c, None);
-        let v = app.bar(Scroll::PianoY).unwrap();
-        let h = app.bar(Scroll::PianoX).unwrap();
-        // Left-drag the vertical thumb down.
-        let y0 = app.scroll_get(Scroll::PianoY);
-        let thumb_y = v.track.y + y0 / v.max * (v.track.h - v.thumb) + v.thumb / 2.0;
-        app.mouse_move(v.track.cx(), thumb_y);
-        app.mouse_down();
-        app.mouse_move(v.track.cx(), thumb_y + 50.0);
-        app.mouse_up();
-        assert!(app.scroll_get(Scroll::PianoY) > y0 + 100.0, "scrolled down");
-        assert_eq!(app.scroll_get(Scroll::PianoX), 0.0);
-        frame(&mut app, &mut c, None);
-        // Right-drag the horizontal bar: sideways scrolls, upward zooms in; vertical scroll stays.
-        let (x1, y1, z1) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY), app.state.piano.px_per_beat);
-        app.mouse_move(h.track.x + 5.0, h.track.cy());
-        app.mouse_down_right();
-        app.mouse_move(h.track.x + 105.0, h.track.cy());
-        app.mouse_up();
-        assert!(app.scroll_get(Scroll::PianoX) > x1, "sideways scroll");
-        assert_eq!(app.state.piano.px_per_beat, z1);
-        frame(&mut app, &mut c, None);
-        app.mouse_move(h.track.x + 5.0, h.track.cy());
-        app.mouse_down_right();
-        app.mouse_move(h.track.x + 5.0, h.track.cy() - 60.0);
-        app.mouse_up();
-        assert!(app.state.piano.px_per_beat > z1 * 1.5, "zoomed in: {}", app.state.piano.px_per_beat);
-        assert_eq!(app.scroll_get(Scroll::PianoY), y1);
-        frame(&mut app, &mut c, None);
-        // Middle-drag the grid: the content follows the mouse.
+        // Middle-drag the grid: the content follows the mouse (dragging left/up scrolls
+        // right/down, from the start — the view starts at the origin, so a drag the other way
+        // would clamp at zero).
         let (x2, y2) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
         let g = app.piano_grid.unwrap();
         app.mouse_move(g.cx(), g.cy());
         app.mouse_down_middle();
-        app.mouse_move(g.cx() + 30.0, g.cy() + 36.0);
+        app.mouse_move(g.cx() - 30.0, g.cy() - 36.0);
         app.mouse_up();
-        assert!((app.scroll_get(Scroll::PianoX) - (x2 - 30.0)).abs() < 0.5);
-        assert!((app.scroll_get(Scroll::PianoY) - (y2 - 36.0)).abs() < 0.5);
+        assert!((app.scroll_get(Scroll::PianoX) - (x2 + 30.0)).abs() < 0.5);
+        assert!((app.scroll_get(Scroll::PianoY) - (y2 + 36.0)).abs() < 0.5);
         frame(&mut app, &mut c, None);
-        // Right-drag the vertical bar (spec: ui/scroll-bars.md): up/down scrolls with the cursor held, sideways
-        // does not scroll.
-        let (x3, y3, row) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY), app.state.piano.row_h);
-        let thumb = |app: &App| {
-            let v = app.bar(Scroll::PianoY).unwrap();
-            (v.track.cx(), v.track.y + app.scroll_get(Scroll::PianoY) / v.max * (v.track.h - v.thumb) + v.thumb / 2.0)
-        };
-        let (tx, ty) = thumb(&app);
-        app.mouse_move(tx, ty);
-        app.mouse_down_right();
-        assert!(app.cursor_locked());
-        app.mouse_move(tx, ty + 20.0);
-        app.mouse_up();
-        assert!(app.scroll_get(Scroll::PianoY) > y3 + 20.0, "down scrolls");
-        assert_eq!((app.scroll_get(Scroll::PianoX), app.state.piano.row_h), (x3, row));
-        frame(&mut app, &mut c, None);
-        // Sideways resizes the key rows around the view centre: right = taller, left = shorter.
-        let g = app.piano_geom().unwrap().grid;
-        let centre_key = |app: &App| (g.cy() - g.y + app.state.piano.scroll_y) / app.state.piano.row_h;
-        let k0 = centre_key(&app);
-        let (tx, ty) = thumb(&app);
-        app.mouse_move(tx, ty);
-        app.mouse_down_right();
-        for i in 1..=6 {
-            app.mouse_move(tx + 4.0 * i as f32, ty);
-        }
-        app.mouse_up();
-        assert_eq!(app.state.piano.row_h, (row * 1.15f32.powi(2)).round(), "24 px right = two steps taller");
-        assert!((centre_key(&app) - k0).abs() < 0.5, "centre key kept: {} vs {k0}", centre_key(&app));
-        frame(&mut app, &mut c, None);
-        let (tx, ty) = thumb(&app);
-        app.mouse_move(tx, ty);
-        app.mouse_down_right();
-        app.mouse_move(tx - 400.0, ty);
-        app.mouse_up();
-        assert_eq!(app.state.piano.row_h, piano::MIN_ROW);
-        // Playlist: the same drag sets the track height in 2 px steps between the limits.
-        app.state.z = vec![Win::Playlist];
-        frame(&mut app, &mut c, None);
-        let v = app.bar(Scroll::PlaylistY).unwrap();
-        let (tx, ty) = (v.track.cx(), v.track.y + v.thumb / 2.0);
-        let h0 = app.state.playlist.row_h;
-        app.mouse_move(tx, ty);
-        app.mouse_down_right();
-        app.mouse_move(tx + 12.0, ty);
-        app.mouse_up();
-        let h1 = app.state.playlist.row_h;
-        assert!(h1 > h0 && h1 % 2.0 == 0.0, "taller in 2 px steps: {h0} -> {h1}");
-        for (dx, want) in [(1000.0, crate::playlist::ROW_MAX), (-1000.0, crate::playlist::ROW_MIN)] {
-            frame(&mut app, &mut c, None);
-            app.mouse_move(tx, ty);
-            app.mouse_down_right();
-            app.mouse_move(tx + dx, ty);
-            app.mouse_up();
-            assert_eq!(app.state.playlist.row_h, want);
-        }
         // Bars without rows (channel rack, picker) only scroll.
         assert_eq!(app.rows_get(Scroll::RackY), None);
     }
@@ -18505,23 +18392,22 @@ mod tests {
         assert_eq!(slots(&app)[..4], ["FX B", "", "", "FX A"], "up, and no further than the first slot");
     }
 
-    /// The piano roll's scroll-bar arrows step their axis (spec: ui/piano-roll.md §1a).
+    /// A scroll step on the piano roll's axes eases (spec: ui/piano-roll.md §1a) — driven straight
+    /// through the step action now (v0.13.31: the scroll-bar arrows are gone with the bars).
     #[test]
-    fn piano_scroll_arrows_step() {
+    fn scroll_step_action_eases_the_piano_axes() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.z = vec![Win::PianoRoll];
         frame(&mut app, &mut c, None);
         for t in [Scroll::PianoY, Scroll::PianoX] {
             let v0 = app.scroll_get(t);
-            let r = hit_rect(&app, &Action::ScrollStep(t, 1));
-            click(&mut app, &mut c, r);
+            app.act(Action::ScrollStep(t, 1));
             // The step eases (General ▸ Display ▸ Smoothing).
             assert!(app.smooth.running(), "{t:?} eases");
             app.ease_to_end();
             assert!(app.scroll_get(t) > v0, "{t:?} steps forward");
-            let r = hit_rect(&app, &Action::ScrollStep(t, -1));
-            click(&mut app, &mut c, r);
+            app.act(Action::ScrollStep(t, -1));
             app.ease_to_end();
             assert!((app.scroll_get(t) - v0).abs() < 0.01, "{t:?} steps back: {v0} -> {}", app.scroll_get(t));
         }
@@ -19898,6 +19784,162 @@ mod tests {
         assert_eq!(mine(&app), vec![orig], "the press's note is taken back");
     }
 
+    /// A slow one-step note drag through the shell (v0.13.31): the finger moves 12 logical px (30 physical) over
+    /// 600 ms — one snap step, just under the touch layer's 32 px slop — so before this fix the lift long-pressed
+    /// and undid the move, and the user saw the note "not move". The note must stay moved, and no menu may open.
+    #[test]
+    fn touch_slow_one_step_note_drag_through_the_shell_moves_the_note() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state);
+        let mine = |app: &App| -> Vec<Note> { piano::notes(&app.state).iter().filter(|n| Some(n.channel) == ch).copied().collect() };
+        let g = app.piano_geom().unwrap();
+        let row = |k: i32| g.y_of(k) + 8.0;
+        // Draw a note on C5 at tick 0 (Draw is the default tool).
+        app.mouse_move(g.x_of(0.0) + 2.0, row(60));
+        app.mouse_down();
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(mine(&app).len(), 1);
+        let orig = mine(&app)[0];
+        // Drag it one step right, slowly: twelve 50 ms steps of 2.5 physical px (1 logical px) — 30 physical px
+        // in 600 ms, past the 550 ms hold, just under the 32 px slop.
+        let jitter: Vec<(f64, f64)> = (1..=12).map(|i| (2.5 * i as f64, 0.0)).collect();
+        hold_clip_shell(&mut app, &mut c, f64::from(g.x_of(5.0)) * 2.5, f64::from(row(60)) * 2.5, &jitter, std::time::Duration::from_millis(50));
+        assert!(app.state.playlist.popup.is_none(), "a slow drag opens no menu");
+        assert_eq!(mine(&app).len(), 1, "no note created");
+        assert_eq!(mine(&app)[0].position, orig.position + 24, "the note moved one step and stayed moved");
+        assert_eq!(mine(&app)[0].key, orig.key, "same key");
+    }
+
+    /// A long-press after a slow note move must not undo the move (v0.13.31): the hold cloned nothing, so there
+    /// is nothing for the long-press to take back — only a click-and-hold clone goes. The menu still opens.
+    #[test]
+    fn touch_long_press_after_a_note_move_keeps_the_move() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state);
+        let mine = |app: &App| -> Vec<Note> { piano::notes(&app.state).iter().filter(|n| Some(n.channel) == ch).copied().collect() };
+        let g = app.piano_geom().unwrap();
+        let row = |k: i32| g.y_of(k) + 8.0;
+        // Draw a note on C5 at tick 0 (Draw is the default tool).
+        app.mouse_move(g.x_of(0.0) + 2.0, row(60));
+        app.mouse_down();
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(mine(&app).len(), 1);
+        let orig = mine(&app)[0];
+        // Move the note one step with a finger drag.
+        app.touch_press = true;
+        app.mouse_move(g.x_of(5.0), row(60));
+        app.mouse_down();
+        app.mouse_move(g.x_of(5.0) + 12.0, row(60));
+        app.mouse_up();
+        app.touch_press = false;
+        assert_eq!(mine(&app)[0].position, orig.position + 24, "moved one step before the hold");
+        // Long-press on the moved note: a fresh press on it, as a real finger would do after
+        // lifting from the drag — its mark already includes the move's step, so the long-press
+        // must not undo the move. Simulated directly (as `touch_hold` does): the press, then
+        // the synthesized right press.
+        app.touch_press = true;
+        app.mouse_move(g.x_of(30.0), row(60));
+        app.mouse_down();
+        app.touch_right = true;
+        app.mouse_down_right();
+        app.mouse_up();
+        app.touch_press = false;
+        let popup = app.state.playlist.popup.clone().expect("long-press on a note opens the menu");
+        assert!(popup.items.iter().any(|i| i.label == "Copy"), "menu has Copy");
+        assert_eq!(mine(&app)[0].position, orig.position + 24, "the move survives the long-press");
+    }
+
+    /// A finger's drag on empty piano-roll grid in Select mode, with nothing selected, scrolls
+    /// the view instead of marqueing (v0.13.31 — the scroll bars are gone, so the finger scrolls).
+    #[test]
+    fn touch_drag_on_empty_piano_grid_in_select_scrolls_the_view() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        app.state.piano.tool = Tool::Select;
+        frame(&mut app, &mut c, None);
+        let g = app.piano_geom().unwrap();
+        let (x0, y0) = (g.x_of(10.0), g.y_of(60) + 8.0);
+        let (sx0, sy0) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
+        touch_drag(&mut app, &mut c, x0, y0, x0 - 100.0, y0 - 50.0);
+        assert!(app.scroll_get(Scroll::PianoX) > sx0, "dragging left scrolls right");
+        assert!(app.scroll_get(Scroll::PianoY) > sy0, "dragging up scrolls down");
+        assert!(app.state.playlist.popup.is_none(), "a scroll drag opens no menu");
+    }
+
+    /// A finger's drag on empty playlist grid in Select mode, with nothing selected, scrolls
+    /// the view instead of marqueing (v0.13.31).
+    #[test]
+    fn touch_drag_on_empty_playlist_grid_in_select_scrolls_the_view() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, empty) = playlist_hold_app(&mut c);
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let (sx0, sy0) = app.state.playlist_scroll;
+        touch_drag(&mut app, &mut c, empty.0, empty.1, empty.0 - 100.0, empty.1 - 50.0);
+        assert!(app.state.playlist_scroll.0 > sx0, "dragging left scrolls right");
+        assert!(app.state.playlist_scroll.1 > sy0, "dragging up scrolls down");
+        assert!(app.state.playlist.popup.is_none(), "a scroll drag opens no menu");
+    }
+
+    /// A two-finger pan moves the view under the midpoint, and a pan outside any scrollable
+    /// grid does nothing (v0.13.31).
+    #[test]
+    fn pan_by_moves_the_view_under_the_midpoint() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        frame(&mut app, &mut c, None);
+        let g = app.piano_geom().unwrap();
+        let (sx0, sy0) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
+        app.pan_by(-100.0, -50.0, g.x_of(10.0), g.y_of(60) + 8.0);
+        assert!(app.scroll_get(Scroll::PianoX) > sx0, "panning left scrolls right");
+        assert!(app.scroll_get(Scroll::PianoY) > sy0, "panning up scrolls down");
+        let (sx1, sy1) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
+        app.pan_by(-100.0, -50.0, 10.0, 10.0);
+        assert_eq!(app.scroll_get(Scroll::PianoX), sx1, "no pan outside a scrollable area");
+        assert_eq!(app.scroll_get(Scroll::PianoY), sy1, "no pan outside a scrollable area");
+    }
+
+    /// The piano roll's and the playlist's scroll bars are gone (v0.13.31): no `Scrollbar` hit
+    /// is registered for their axes — while the axes themselves stay registered, so `scroll_set`
+    /// still clamps against their `max`. Each window is framed alone: together, the piano roll
+    /// covers the playlist and it never paints.
+    #[test]
+    fn no_scrollbar_hits_for_the_piano_roll_and_the_playlist() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        assert!(
+            !app.hits.iter().any(|h| matches!(h.action, Action::Scrollbar(Scroll::PlaylistX | Scroll::PlaylistY))),
+            "no scroll-bar hit for the playlist's removed bars"
+        );
+        assert!(app.bar(Scroll::PlaylistX).is_some(), "PlaylistX still registered");
+        assert!(app.bar(Scroll::PlaylistY).is_some(), "PlaylistY still registered");
+        app.state.z = vec![Win::PianoRoll];
+        frame(&mut app, &mut c, None);
+        assert!(
+            !app.hits.iter().any(|h| matches!(h.action, Action::Scrollbar(Scroll::PianoX | Scroll::PianoY))),
+            "no scroll-bar hit for the piano roll's removed bars"
+        );
+        assert!(app.bar(Scroll::PianoX).is_some(), "PianoX still registered");
+        assert!(app.bar(Scroll::PianoY).is_some(), "PianoY still registered");
+    }
+
     /// A touch as the Android shell feeds it (`main_body.rs`): the touch layer's synthesized
     /// events, `touch_right` from its `long_press` flag, `touch_press` on for each batch, a
     /// repaint between batches as the shell redraws. The phone's UI scale is `k`
@@ -20320,6 +20362,97 @@ mod tests {
         assert!((i64::from(orig.length) - i64::from(clip.length) - i64::from(bar)).abs() <= 2, "one bar shorter: {} -> {}", orig.length, clip.length);
         let speed = pl::audio_speed(&app.state, clip.source);
         assert!(speed > 1.0, "faster than 1x, got {speed}");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Stretching a looped clip keeps its repetitions on the beat grid (v0.13.31): a 2-bar loop at 6 bars
+    /// stretched to 8 bars had a 10.67-beat cycle, and the hi-hat fell off the beat from the second pass. The
+    /// cycle is quantized to whole beats (11) and the clip to a whole number of cycles (33 beats), so every
+    /// pass starts on a beat.
+    #[test]
+    fn stretch_loop_clip_quantizes_its_cycle_to_whole_beats() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::Playlist];
+        app.set_tempo(120.0);
+        app.paint(&mut c, None);
+        pl::arr_mut(&mut app.state).clips.clear();
+        // A 4 s sample is exactly 2 bars at 120 BPM.
+        let wav = std::env::temp_dir().join(format!("os-app-stretch-loop-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48000, &[0.5; 384000]).unwrap();
+        let ci = pl::add_audio_clip(&mut app.state, &wav.to_string_lossy(), 0, 0).expect("audio clip added");
+        frame(&mut app, &mut c, None);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let row = app.state.project.channels.len() - 1;
+        assert_eq!(pl::clips(&app.state)[ci].length, 2 * bar, "the sample is 2 bars");
+        // Loop-extend the clip to 6 bars, as a loop resize does: the window covers the whole sample.
+        pl::arr_mut(&mut app.state).clips[ci].length = 6 * bar;
+        pl::arr_mut(&mut app.state).clips[ci].window = Some((0.0, 4000.0));
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[ci]);
+        touch_tap(&mut app, &mut c, body.cx(), body.cy());
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        touch_drag(&mut app, &mut c, hr.cx(), hr.cy(), hr.cx() + 2.0 * g.bar_w, hr.cy());
+        let clip = pl::clips(&app.state)[ci];
+        let beats = app.state.project.channels[row].sound.stretch_time().expect("a stretch time is set");
+        assert!((beats - 11.0).abs() < 1e-4, "the cycle is 11 whole beats, not 10.67: {beats}");
+        assert!((i64::from(clip.length) - 33 * 96).abs() <= 2, "three whole cycles: {} ticks", clip.length);
+        assert_eq!(clip.window, Some((0.0, 4000.0)), "the same part of the sample");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// A finger that misses the stretch pill still grabs the stretch (v0.13.31): the press zone is the pill
+    /// fattened plus the clip's bottom-right corner band, not the exact 32×24 pill. In Select mode the zone
+    /// is wider still, so a press 26 px off the pill grabs; in Draw that same press does not.
+    #[test]
+    fn stretch_handle_grab_zone_catches_a_finger_that_misses_the_pill() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "grab");
+        let ci = pl::clips(&app.state).len() - 1;
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let hr = pl::stretch_handle_rect(&g.clip_rect(&pl::clips(&app.state)[ci])).expect("a stretch handle");
+        // 20 px left of the pill's centre, below the clip: off the pill, on empty grid — yet a stretch.
+        app.touch_press = true;
+        // A press on the same clip within 450 ms is a double-click (it opens the sampler), so the mark is
+        // cleared before each press here, as the stretch tests do after a tap.
+        app.state.playlist.last_clip = None;
+        app.mouse_move(hr.cx() - 20.0, hr.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::StretchR { .. }))), "20 px left of the pill still stretches: {:?}", app.drag);
+        app.mouse_up();
+        // 20 px right of the pill's centre: past the clip's end, off the pill — still a stretch.
+        app.state.playlist.last_clip = None;
+        app.mouse_move(hr.cx() + 20.0, hr.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::StretchR { .. }))), "20 px right of the pill still stretches: {:?}", app.drag);
+        app.mouse_up();
+        app.touch_press = false;
+        // In Select mode, 26 px left of the pill's centre grabs; in Draw it would not.
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        app.touch_press = true;
+        app.state.playlist.last_clip = None;
+        app.mouse_move(hr.cx() - 26.0, hr.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::StretchR { .. }))), "Select grabs 26 px off the pill: {:?}", app.drag);
+        app.mouse_up();
+        app.touch_press = false;
+        app.state.playlist.tool = pl::PlTool::Draw;
+        frame(&mut app, &mut c, None);
+        app.touch_press = true;
+        app.state.playlist.last_clip = None;
+        app.mouse_move(hr.cx() - 26.0, hr.cy());
+        app.mouse_down();
+        assert!(!matches!(app.drag, Some(Drag::Pl(pl::PlDrag::StretchR { .. }))), "Draw does not grab 26 px off the pill: {:?}", app.drag);
+        app.mouse_up();
+        app.touch_press = false;
         let _ = std::fs::remove_file(&wav);
     }
 

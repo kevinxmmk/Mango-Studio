@@ -843,6 +843,14 @@ impl ApplicationHandler for Shell {
                 self.pending = true;
                 window.request_redraw();
             }
+            // Moving both fingers together pans the view under their midpoint (v0.13.31).
+            if let Some(p) = self.touch.take_pan() {
+                let (x, y) = self.to_app(&window, p.x, p.y);
+                let k = ui_scale(&window);
+                self.app.pan_by((p.dx / k) as f32, (p.dy / k) as f32, x, y);
+                self.pending = true;
+                window.request_redraw();
+            }
             return;
         }
         match event {
