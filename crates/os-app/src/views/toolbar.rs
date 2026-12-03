@@ -136,6 +136,11 @@ fn btn(x: f32, y: f32) -> Rect {
     Rect::new(x, y, 30.0, 33.0)
 }
 
+/// The Pitcher button's rect in the toolbar band's home px (v0.13.26): wins[9], right after the Touch controller —
+/// the same rect `window_buttons` draws it at (`btn(973.0 + 33.0 * 9, 45.0)`). Damage this when its on/off state
+/// flips, so a hover or selection change repaints the button.
+pub(crate) const PITCHER_RECT: Rect = Rect::new(973.0 + 33.0 * 9.0, 45.0, 30.0, 33.0);
+
 /// What a panel paints with: where it is, where the row's room ends (`room`, band px) and whether it is a palette
 /// tile's picture (`preview`: nothing it paints may change the state, such as the tempo digits' places).
 struct Ctx<'a> {
@@ -288,7 +293,7 @@ fn panel(ui: &mut Ui, c: &Ctx, p: Panel) -> bool {
         Panel::Snap => snap(ui, c),
         Panel::Pattern => pattern(ui, c),
         Panel::Windows => return window_buttons(ui, c, 0..5),
-        Panel::Tools => return window_buttons(ui, c, 5..9),
+        Panel::Tools => return window_buttons(ui, c, 5..10),
         Panel::Space | Panel::Flex => {}
     }
     true
@@ -903,8 +908,9 @@ fn pattern(ui: &mut Ui, c: &Ctx) {
     icons::draw(ui.c, Icon::Plus, add, t.glyph);
 }
 
-/// Window buttons `which` of the row of nine (spec: ui/toolbar-buttons.md §2; right clicks in `App::toolbar_right`):
-/// the window buttons are the first five, the pickers and tools the rest.
+/// Window buttons `which` of the row of ten (spec: ui/toolbar-buttons.md §2; right clicks in `App::toolbar_right`):
+/// the window buttons are the first five, the pickers and tools the rest — the last, Pitcher, opens the pitch
+/// corrector on the selected audio clip.
 fn window_buttons(ui: &mut Ui, c: &Ctx, which: Range<usize>) -> bool {
     let a = c.a;
     let wins = [
@@ -917,6 +923,7 @@ fn window_buttons(ui: &mut Ui, c: &Ctx, which: Range<usize>) -> bool {
         (Icon::Plug, Action::PickerOpen, "Plugin picker (F8)"),
         (Icon::Kick, Action::ToggleWin(Win::Tapper), "Tempo tapper (Ctrl+F5)"),
         (Icon::Touch, Action::ToggleWin(Win::Touch), "Touch controller (Alt+F7)"),
+        (Icon::Pitch, Action::PitchCorrectSelected, "Pitch corrector"),
         // FL's store button is hidden: its stand-in, a repository of free and open-source plugins (spec:
         // ui/main-window.md §3), had the plugin picker's icon. It is to come back with a shop icon.
     ];
@@ -924,6 +931,12 @@ fn window_buttons(ui: &mut Ui, c: &Ctx, which: Range<usize>) -> bool {
         let r = a.r(btn(973.0 + 33.0 * i as f32, 45.0));
         if r.right() > c.fit {
             return false;
+        }
+        if matches!(action, Action::PitchCorrectSelected) && crate::pitch_correct::pitch_target(c.s).is_none() {
+            // No audio clip to correct: greyed out and never acts, like the piano roll's unavailable buttons.
+            ui.off(r, "Pitch corrector: select an audio clip first");
+            icons::draw(ui.c, icon, Rect::new(r.x + 5.0, r.y + 6.5, 20.0, 20.0), ui.t.text_faint);
+            continue;
         }
         let hov = ui.hit(r, action.clone(), hint) || ui.down(r, &action);
         let ink = super::tool_face(ui, r, if hov { super::Look::Hot } else { super::Look::Off });

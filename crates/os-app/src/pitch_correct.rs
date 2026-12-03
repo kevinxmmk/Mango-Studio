@@ -476,6 +476,20 @@ pub enum PCAct {
     PlayToggle,
 }
 
+/// The audio clip the toolbar's Pitcher button (v0.13.26) would open the corrector on: the first selected audio
+/// clip — a channel clip whose channel has a sample — else the hovered one. The same selection-then-hover order as
+/// `Cmd::ToggleReverse`. `None` means the button is off.
+pub fn pitch_target(s: &crate::app::State) -> Option<usize> {
+    let clips = crate::playlist::clips(s);
+    let audio = |i: usize| {
+        clips.get(i).map_or(false, |c| match c.source {
+            ClipSource::Channel(ch) => s.project.channel(ch).is_some_and(|chan| chan.sample_path.is_some()),
+            ClipSource::Pattern(_) => false,
+        })
+    };
+    s.playlist.sel.iter().copied().find(|&i| audio(i)).or_else(|| s.playlist.hover_clip.filter(|&i| audio(i)))
+}
+
 /// Open the corrector on audio clip `i`: the dialog opens and the sample is analysed on its thread.
 pub fn open_from_clip(app: &mut App, i: usize) -> String {
     let s = &app.state;

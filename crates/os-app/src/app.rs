@@ -218,6 +218,8 @@ pub enum Action {
     /// The Arpeggiate dialog's buttons, switches and menus (spec: ui/piano-arpeggiate.md).
     Arp(crate::arpeggiate::Act),
     Pitch(crate::pitch_correct::PCAct),
+    /// The toolbar's Pitcher button (v0.13.26): open the pitch corrector on the selected audio clip.
+    PitchCorrectSelected,
     /// The BPM popup's controls (a tap on the tempo box, v0.13.20).
     TempoPop(crate::tempo_pop::TempoPopAct),
     /// The Flam, Flip and Scale levels dialogs' switches and buttons (spec: as `Win::PianoDlg`).
@@ -6391,8 +6393,14 @@ impl App {
                             None => self.invalidate(),
                         }
                     }
+                    let had_target = crate::pitch_correct::pitch_target(&self.state).is_some();
                     self.state.playlist.hover_clip = auto;
                     self.state.playlist.hover_handle = handle;
+                    // The toolbar's Pitcher button follows the hovered audio clip (v0.13.26): if the hover flips
+                    // its target, repaint the button too, or it would keep its old greyed-out / lit face.
+                    if had_target != crate::pitch_correct::pitch_target(&self.state).is_some() {
+                        self.damage_band(crate::views::toolbar::PITCHER_RECT);
+                    }
                 }
                 if let (Some(i), Some(h)) = (hit, handle) {
                     hint = Cow::Owned(crate::playlist::handle_hint(&crate::playlist::clips(&self.state)[i], h));
@@ -6406,12 +6414,19 @@ impl App {
                     }
                 }
             }
-        } else if let Some(i) = self.state.playlist.hover_clip.take() {
+        } else if let Some(i) = self.state.playlist.hover_clip {
+            // The mouse left the playlist: the hovered clip goes, and with it the Pitcher button's target
+            // (v0.13.26) — repaint the button if that flips it.
+            let had_target = crate::pitch_correct::pitch_target(&self.state).is_some();
+            self.state.playlist.hover_clip = None;
             self.state.playlist.hover_handle = None;
             let r = self.pl_grid.zip(crate::playlist::clips(&self.state).get(i)).map(|(g, c)| crate::playlist::PGeom::new(&self.state, g).clip_rect(c));
             match r {
                 Some(r) => self.damage_rect(r.outset(6.0)),
                 None => self.invalidate(),
+            }
+            if had_target != crate::pitch_correct::pitch_target(&self.state).is_some() {
+                self.damage_band(crate::views::toolbar::PITCHER_RECT);
             }
         }
         let changed = hover != self.hover || hint != self.hint || resize != self.resize_cursor;
@@ -9390,6 +9405,15 @@ impl App {
             Action::Strum(a) => self.strum_act(a),
             Action::Arp(a) => self.arp_act(a),
             Action::Pitch(a) => self.pitch_act(a),
+            Action::PitchCorrectSelected => {
+                // The toolbar's Pitcher button (v0.13.26): the same path as tap clip > Edit on an audio clip. The
+                // button is off without a target, so the message below is only a safety net for a stale hit.
+                let target = crate::pitch_correct::pitch_target(&self.state);
+                self.state.message = Some(match target {
+                    Some(i) => crate::playlist::run(self, crate::playlist::Cmd::PitchCorrect(i)).unwrap_or_default(),
+                    None => "Pitch corrector: select an audio clip first".into(),
+                });
+            }
             Action::PianoDlg(a) => self.piano_dlg_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
             Action::Monitor => {
@@ -14775,8 +14799,11 @@ mod tests {
         let check = |app: &mut App, a: &mut Canvas, b: &mut Canvas, what: &str| {
             let d = app.take_damage();
             let Some(Some(rects)) = &d else { panic!("{what}: repaints regions, not the frame") };
-            // The hint panel follows the hovered thing; everything else stays inside the playlist.
-            let inside = rects.iter().filter(|r| r.intersect(&HINT_RECT) != **r);
+            // The hint panel follows the hovered thing, and the toolbar's Pitcher button follows the hovered audio
+            // clip (v0.13.26); everything else stays inside the playlist.
+            let inside = rects.iter().filter(|r| {
+                r.intersect(&HINT_RECT) != **r && r.intersect(&crate::views::toolbar::PITCHER_RECT) != **r
+            });
             let bound = inside.fold(Rect::default(), |u, r| if u.is_empty() { *r } else { u.union(r) });
             assert!(bound.intersect(&pl) == bound, "{what}: only the playlist is repainted ({bound:?})");
             frame_damage(app, a, d);
@@ -24656,6 +24683,73 @@ mod tests {
         let b = hit_rect(&app, &Action::ToggleWin(Win::Browser));
         right(&mut app, &mut c, b, (b.cx(), b.cy()));
         assert!(crate::plugin_menu::is_open(&app.state) && app.state.show_browser == shown);
+    }
+
+    /// The toolbar's Pitcher button (v0.13.26): a small button right after the Touch controller in the Tools panel,
+    /// opening the pitch corrector on the selected audio clip; off (greyed out, no hit) without one.
+    #[test]
+    fn toolbar_pitcher_button_after_touch() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        frame(&mut app, &mut c, None);
+        let touch = hit_rect(&app, &Action::ToggleWin(Win::Touch));
+        // No audio clip selected: the button is off — a Placeholder hit in the next slot, no PitchCorrectSelected hit.
+        let off = app
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.action == Action::Placeholder("Pitch corrector: select an audio clip first"))
+            .map(|h| h.rect)
+            .expect("the off Pitcher");
+        assert_eq!((off.x, off.y), (touch.x + 33.0, touch.y));
+        assert!(!app.hits.iter().any(|h| h.action == Action::PitchCorrectSelected));
+        // The Tools panel grew by one 33 px button (v0.13.26); its first button still ends at 1168.
+        assert_eq!(crate::toolbar::Panel::Tools.home(), (1, 1136.0, 1303.0));
+        assert_eq!(crate::toolbar::Panel::Tools.width(), 167.0);
+        assert_eq!(crate::toolbar::Panel::Tools.first_end(), 1168.0);
+    }
+
+    /// Tapping the Pitcher button with an audio clip selected opens the pitch corrector on it.
+    #[test]
+    fn toolbar_pitcher_opens_dialog_on_selected_audio_clip() {
+        let path = std::env::temp_dir().join(format!("os_pitcher_{}.wav", std::process::id()));
+        write_sine_wav(&path, 440.0, 1.0);
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        let clip = crate::playlist::add_audio_clip(&mut app.state, &path.to_string_lossy(), 0, 0).expect("the clip");
+        frame(&mut app, &mut c, None);
+        let touch = hit_rect(&app, &Action::ToggleWin(Win::Touch));
+        let r = hit_rect(&app, &Action::PitchCorrectSelected);
+        assert_eq!((r.x, r.y), (touch.x + 33.0, touch.y), "right after Touch");
+        click(&mut app, &mut c, r);
+        assert!(app.state.shown(Win::Pitch), "the dialog opened");
+        assert!(app.state.message.as_deref().unwrap_or("").contains("Analysing"), "{:?}", app.state.message);
+        assert_eq!(app.state.pitch_correct.clip, clip, "the selected clip");
+        for _ in 0..300 {
+            app.tick();
+            if app.state.pitch_correct_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state.pitch_correct_job.is_none(), "the analysis finished");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Tapping Pitcher with no audio clip selected leaves the dialog closed: the button is off, and the action
+    /// itself is only a safety net that says so.
+    #[test]
+    fn toolbar_pitcher_without_clip_does_nothing() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        frame(&mut app, &mut c, None);
+        app.state.message = None;
+        app.act(Action::PitchCorrectSelected);
+        assert!(!app.state.shown(Win::Pitch), "no dialog without a clip");
+        assert_eq!(app.state.message.as_deref(), Some("Pitch corrector: select an audio clip first"));
     }
 
     /// The time display's right-click menu (spec: ui/time-display.md §1, §3): every mode and middle unit works, one
