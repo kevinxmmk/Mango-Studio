@@ -1526,8 +1526,9 @@ pub struct App {
     pub(crate) pattern_render: Option<crate::pattern_render::Pending>,
     /// `device::opens` when the hosted plugins last followed the output device's rate (`follow_device`).
     device_opens: u64,
-    /// The project and tempo as last opened, saved or created: anything else has unsaved changes.
-    pub(crate) saved: (Project, f64),
+    /// The project and tempo as last opened, saved or created, and whether the project counts as unsaved for a reason
+    /// the model cannot see (a session restored from a snapshot that was unsaved): anything else has unsaved changes.
+    pub(crate) saved: (Project, f64, bool),
 }
 
 /// Window-level requests the shell must carry out after an event.
@@ -1756,7 +1757,7 @@ impl App {
             export_reveal: false,
             pattern_render: None,
             device_opens: 0,
-            saved: (Project::default(), 0.0),
+            saved: (Project::default(), 0.0, false),
         };
         // The snap settings are program settings, kept in the user folder (spec: ui/global-snap.md §6).
         let snap = crate::snap::load();
@@ -2117,13 +2118,19 @@ impl App {
 
     /// The project as it is now counts as saved (opened, saved, new).
     pub(crate) fn mark_saved(&mut self) {
-        self.saved = (self.state.project.clone(), self.state.tempo);
+        self.saved = (self.state.project.clone(), self.state.tempo, false);
         self.state.plugin_edited = false;
+    }
+
+    /// The project was restored from a session snapshot taken while it had unsaved changes: it still counts as
+    /// unsaved, so replacing or closing it asks first.
+    pub(crate) fn mark_restored_unsaved(&mut self) {
+        self.saved.2 = true;
     }
 
     /// Whether the project changed since it was last opened, saved or created, a hosted plugin's settings included.
     pub fn unsaved(&self) -> bool {
-        self.saved.0 != self.state.project || self.saved.1 != self.state.tempo || self.state.plugin_edited
+        self.saved.0 != self.state.project || self.saved.1 != self.state.tempo || self.saved.2 || self.state.plugin_edited
     }
 
     /// The system asks the window to close (its close shortcut, a taskbar or dock). The dialog-like windows drawn

@@ -200,10 +200,13 @@ impl App {
         true
     }
 
-    /// At startup, when no project file was passed to Lemon Studio: the Startup project's choice. Empty project keeps
-    /// the built-in project `App::new` made; Last used project opens the project file last opened or saved, else (and
-    /// for Default template) FILE ▸ New's project.
+    /// At startup, when no project file was passed to Lemon Studio: the last session first — the project as it was
+    /// left, saved or not (`crate::session::restore`). Only when there is no session to bring back does the Startup
+    /// project's choice apply: the built-in project, the Default template, or the project file last opened or saved.
     pub fn startup_project(&mut self) {
+        if crate::session::restore(self) {
+            return;
+        }
         let choice = prefs::index(&prefs::STARTUP_PROJECT);
         if choice == 0 {
             return;

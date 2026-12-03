@@ -144,6 +144,7 @@ mod recent;
 mod theme_adjust;
 mod theme_library;
 mod sample_pack;
+mod session;
 mod sound_kit;
 mod templates;
 mod timesig;

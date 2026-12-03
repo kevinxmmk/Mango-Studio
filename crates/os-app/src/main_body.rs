@@ -715,7 +715,10 @@ impl ApplicationHandler for Shell {
 
     /// Android backgrounded the app: its surface goes with the ANativeWindow it was made from, and presenting into
     /// the stale one does nothing (the reopened app was a black screen). The next `resumed` frame remakes it.
+    /// The session snapshot goes here too, so the project is still there when the app is opened again
+    /// (`crate::session::write`): best-effort, and never in the way of the suspend.
     fn suspended(&mut self, _el: &ActiveEventLoop) {
+        crate::session::write(&mut self.app);
         self.surface = None;
     }
 
