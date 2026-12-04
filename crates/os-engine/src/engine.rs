@@ -4405,7 +4405,13 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport, channe
                             // end. An uncut clip plays once, whatever its length, and a channel
                             // whose hosted sampler loops the sample (its voices never run out)
                             // or with no sample to measure keeps one voice. The cycle is the
-                            // sample's remainder from the window start, in ticks.
+                            // sample's remainder from the window start, in ticks. It is the
+                            // remainder in output frames times the seconds per output frame
+                            // (`frame_s`): dividing by the sample rate instead (v0.13.33) ran
+                            // the cycle long by output/sample whenever the rates differed, so
+                            // the voice ran out of sample early and a whole hit went quiet at
+                            // every seam (44.1 kHz sample at 48 kHz output: 0.33 s of silence
+                            // per 2-bar cycle).
                             let cycle = channels.get(usize::from(ch)).and_then(|st| {
                                 let (frames, rate) = st.played()?;
                                 if !st.rules.ring.is_finite() {
@@ -4419,7 +4425,7 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport, channe
                                 }
                                 let ppq = f64::from(project.ppq.max(1));
                                 let tick_tempo = project.tick_tempo(project.tempo.unwrap_or(140.0));
-                                let ticks = (remaining / st.src_ratio.max(1e-9) / f64::from(rate) * ppq * tick_tempo / 60.0).round() as u64;
+                                let ticks = (remaining / st.src_ratio.max(1e-9) * st.frame_s * ppq * tick_tempo / 60.0).round() as u64;
                                 (ticks > 0 && ticks < len).then_some(ticks)
                             });
                             match (c.window.is_some(), cycle) {
@@ -5282,6 +5288,94 @@ mod tests {
         assert!((at(112) - 0.5).abs() < 1e-4, "first pass sounds: {}", at(112));
         assert!((at(336) - 0.5).abs() < 1e-4, "second pass repeats the sample: {}", at(336));
         assert!((at(560) - 0.5).abs() < 1e-4, "third pass repeats the sample: {}", at(560));
+    }
+
+    /// A click train: one short burst per 8th note, `bars` bars at 130 BPM, as a stereo
+    /// WAV at `sample_rate`. Returns the path.
+    fn click_train_wav(sample_rate: u32, bars: u32, tag: &str) -> std::path::PathBuf {
+        let eighth = sample_rate as f64 * 60.0 / 130.0 / 2.0;
+        let frames = (eighth * 8.0 * bars as f64).round() as usize;
+        let mut data = vec![0.0f32; frames * 2];
+        let burst = (sample_rate as f64 * 0.02) as usize; // 20 ms burst
+        for k in 0..(8 * bars) {
+            let start = (k as f64 * eighth).round() as usize;
+            for i in 0..burst {
+                if start + i >= frames {
+                    break;
+                }
+                let t = i as f64 / sample_rate as f64;
+                let v = (0.8 * (-t / 0.006).exp() * (2.0 * std::f64::consts::PI * 1800.0 * t).sin()) as f32;
+                data[(start + i) * 2] = v;
+                data[(start + i) * 2 + 1] = v;
+            }
+        }
+        let wav = std::env::temp_dir().join(format!("os-engine-seam-{sample_rate}-{tag}-{}.wav", std::process::id()));
+        crate::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), sample_rate, &data).unwrap();
+        wav
+    }
+
+    /// Renders a windowed audio clip of `click_bars` bars of clicks, stretched to
+    /// `stretch_beats` (None = no stretch), the clip `clip_beats` beats long, at 130 BPM
+    /// with the engine at 48 kHz, and returns the detected click onsets in seconds.
+    fn looped_clip_onsets(sample_rate: u32, click_bars: u32, stretch_beats: Option<f64>, clip_beats: u32, tag: &str) -> Vec<f64> {
+        use os_model::{Clip, ClipSource};
+        let wav = click_train_wav(sample_rate, click_bars, tag);
+        let eighth_ms = 60000.0 / 130.0 / 2.0;
+        let mut c = Clip::new(0, clip_beats * 96, 0, ClipSource::Channel(0));
+        c.window = Some((0.0, eighth_ms * 8.0 * click_bars as f64));
+        let mut p = song(vec![], vec![c]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        if let Some(beats) = stretch_beats {
+            p.channels[0].sound.set_stretch_time(beats);
+        }
+        let out = Engine::new(&p, &mut SampleLibrary::new(None), 48000, PlayMode::Song).render_all(3200);
+        click_onsets(&out, 48000).iter().map(|&(f, _)| f as f64 / 48000.0).collect()
+    }
+
+    /// The largest gap between consecutive onsets, ignoring the first and last
+    /// interval (the clip's outer fades may swallow an edge click).
+    fn max_inner_interval(on: &[f64]) -> f64 {
+        let iv: Vec<f64> = on.windows(2).map(|w| w[1] - w[0]).collect();
+        if iv.len() <= 2 {
+            return 0.0;
+        }
+        iv[1..iv.len() - 1].iter().fold(0.0f64, |m, &x| m.max(x))
+    }
+
+    // A looped audio clip must not stumble at the seam when the sample rate differs
+    // from the output rate (v0.13.33): the cycle is the sample's remainder in ticks,
+    // and the engine divided it by the sample rate instead of the output rate — the
+    // cycle ran long by output/sample, so the voice ran out of sample early and a
+    // whole hit went quiet at every pass boundary (user video 2026-12-04: 0.33 s of
+    // silence at the seam, 0.56 s between the hits around it, cycle 8 beats).
+    #[test]
+    fn looped_audio_clip_seam_has_no_gap_when_sample_rate_differs_from_output_rate() {
+        // 2 bars of 8th clicks at 44.1 kHz, clip 6 bars: 3 passes of 2 bars.
+        let on = looped_clip_onsets(44100, 2, None, 24, "plain");
+        assert!(on.len() >= 40, "too few clicks detected: {} {on:?}", on.len());
+        let gap = max_inner_interval(&on);
+        assert!(gap < 0.35, "a seam swallowed a hit: max inner interval {gap:.3} s in {on:?}");
+    }
+
+    #[test]
+    fn looped_audio_clip_seam_has_no_gap_when_rates_match() {
+        // Control: the same loop at 48 kHz has no rate mismatch, so no seam gap even
+        // before the fix — if this fails, the bug is elsewhere.
+        let on = looped_clip_onsets(48000, 2, None, 24, "control");
+        assert!(on.len() >= 40, "too few clicks detected: {} {on:?}", on.len());
+        let gap = max_inner_interval(&on);
+        assert!(gap < 0.35, "max inner interval {gap:.3} s in {on:?}");
+    }
+
+    #[test]
+    fn stretched_looped_audio_clip_seam_has_no_gap_when_rates_differ() {
+        // The user's case: the clip stretched with the pill (stretch time 11 beats —
+        // the v0.13.31 quantization: cycle 11 beats, clip 33 beats = 3 passes).
+        let on = looped_clip_onsets(44100, 2, Some(11.0), 33, "stretched");
+        assert!(on.len() >= 40, "too few clicks detected: {} {on:?}", on.len());
+        let gap = max_inner_interval(&on);
+        assert!(gap < 0.45, "a seam swallowed a hit: max inner interval {gap:.3} s in {on:?}");
     }
 
     fn song_notes(p: &Project) -> Vec<(u64, Option<u64>)> {
