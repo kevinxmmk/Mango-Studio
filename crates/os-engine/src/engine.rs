@@ -254,8 +254,11 @@ struct ChannelState {
     src_ratio: f64,
     /// The pitch knob in cents as control points and automation leave it, and what the channel adds to it: fine tune,
     /// root note and (when the channel follows it) the main pitch (spec: audio/voice-levels.md "The channel's levels").
-    /// `pitched` is false when the channel's pitch does not move its sample: a stretch time fits it, or a realtime
-    /// stretch method, whose pitch is in `keyed` (spec: audio/time-stretch.md).
+    /// `pitched` is false when the channel's pitch does not move its own voices: a stretch time fits it, or a
+    /// realtime stretch method, whose pitch is in `keyed` (spec: audio/time-stretch.md). A hosted instrument never
+    /// has a keyed copy, so it hears the pitch through `hosted_shift` whenever `pitch_applies` (below) says the
+    /// pitch still moves the sound — v0.13.34: with SYNC on, `pitched` is false but the hosted sampler must still
+    /// be tuned, or the knob does nothing at all on a hosted clip.
     knob: f64,
     init_knob: f64,
     /// A controller's pitch bend in cents on top of the knob, while its wheel is off centre (never saved; spec:
@@ -265,6 +268,10 @@ struct ChannelState {
     root: u8,
     main: Option<i32>,
     pitched: bool,
+    /// Whether the channel's pitch still moves its sound: not when a stretch time fits it, except in the realtime
+    /// methods (spec: audio/time-stretch.md "Channel pitch"). The hosted instrument hears it as a tuning even
+    /// when `pitched` is false (a realtime stretch); a resample stretch still ignores it.
+    pitch_applies: bool,
     /// Values at the start of playback, restored when control points are replayed from the top.
     init: (f64, f64, f64),
     /// Volume parameter 0..=1 (before the volume law) at the start of the current span.
@@ -549,10 +556,13 @@ impl ChannelState {
     }
 
     /// The tuning (semitones) a hosted instrument hears with each note: the channel's pitch, without the root note and
-    /// fine tune when the instrument applies those itself.
+    /// fine tune when the instrument applies those itself. Gated on `pitch_applies`, not `pitched`: a realtime
+    /// stretch (SYNC) leaves `pitched` false — the engine's own voices take the pitch from the keyed copy — but the
+    /// hosted instrument has no keyed copy, so it must still be tuned, or the pitch knob does nothing on a hosted
+    /// clip (v0.13.34). A resample stretch still reports 0: the pitch does not move a stretched clip.
     fn hosted_shift(&self) -> f32 {
         let shift = if self.own_tuning {
-            if self.pitched { (f64::from(laws::channel_pitch(self.knob, 0, 60, self.main)) + 6000.0) / 100.0 } else { 0.0 }
+            if self.pitch_applies { (f64::from(laws::channel_pitch(self.knob, 0, 60, self.main)) + 6000.0) / 100.0 } else { 0.0 }
         } else {
             12.0 * (self.base_rate / self.src_ratio).log2()
         };
@@ -1266,13 +1276,17 @@ impl Engine {
                 // v0.13.31: only sampler channels are downgraded — Lemon Sampler plays those by resampling, so their
                 // notes must stay resampled for the hosted and engine-played paths to sound the same (a sampler's
                 // sound must not depend on how the engine was built: `Engine::new` plus an instrument attached
-                // later has to agree with `with_instruments`). Audio clips are never hosted — the engine always
-                // plays them itself — so they keep their realtime, pitch-preserving stretch, and SYNC holds the
-                // duration while the pitch knob moves. Before this, every channel was downgraded on the main audio
-                // thread (`host_library`), and the pitch knob moved the rate instead (+12 semitones = half the
-                // duration). A sampler channel without an instance keeps the old resample behaviour for the same
-                // reason: it must agree with the hosted path. (Note: `is_sampler()` also covers audio clips — the
-                // match here is deliberately the single `Sampler` kind.)
+                // later has to agree with `with_instruments`). Audio clips keep their realtime, pitch-preserving
+                // stretch here: on the paths where the engine plays them itself (a preview with no instruments, an
+                // export), SYNC holds the duration while the pitch knob moves through the keyed copy. v0.13.34:
+                // audio clip channels ARE hosted too (the app hosts Lemon Sampler on every `is_sampler()` channel),
+                // so on the phone the hosted sampler plays them — and the pitch reaches it only through
+                // `hosted_shift`, which must not be gated on `pitched` (false for a realtime stretch). Before this,
+                // every channel was downgraded on the main audio thread (`host_library`), and the pitch knob moved
+                // the rate instead (+12 semitones = half the duration). A sampler channel without an instance keeps
+                // the old resample behaviour for the same reason: it must agree with the hosted path. (Note:
+                // `is_sampler()` also covers audio clips — the match here is deliberately the single `Sampler`
+                // kind.)
                 if library.resample_stretches && matches!(ch.kind, ChannelKind::Sampler) {
                     if let Stretching::Whole { factor, .. } | Stretching::Realtime { factor, .. } = how {
                         how = Stretching::Resample { speed: 1.0 / factor };
@@ -1293,7 +1307,8 @@ impl Engine {
                         realtime = Some((factor, cents));
                     }
                 }
-                let pitched = ch.sound.channel_pitch_applies() && realtime.is_none();
+                let pitch_applies = ch.sound.channel_pitch_applies();
+                let pitched = pitch_applies && realtime.is_none();
                 let src_ratio = played.map_or(1.0, |(_, r)| f64::from(r) / f64::from(rate)) * speed;
                 let insert = usize::from(ch.mixer_track).min(n_tracks - 1);
                 let knob = f64::from(ch.pitch_cents);
@@ -1315,6 +1330,7 @@ impl Engine {
                     root: ch.misc.root,
                     main,
                     pitched,
+                    pitch_applies,
                     init: (volume, ch.pan, src_ratio),
                     vol_v: ch.volume,
                     init_v: ch.volume,
@@ -6169,6 +6185,69 @@ mod tests {
         assert_eq!(log.lock().unwrap().0, vec![(60, 3.0), (60, 0.0)], "back to its own pitch");
     }
 
+    // v0.13.34: the pitch knob on a SYNC'd audio clip reaches its hosted sampler. An audio clip channel is hosted
+    // (Lemon Sampler plays it, the engine's voices never start), so the pitch only reaches it as the tuning
+    // `hosted_shift` reports — which was 0 whenever the stretch was realtime, because `pitched` is false then. The
+    // video behind this: a loop clip at +11 st with SYNC on, centroid stuck at ~9 kHz, interval stuck at ~0.23 s.
+    #[test]
+    fn sync_pitch_tunes_a_hosted_audio_clip() {
+        use os_model::{Clip, ClipSource, stretch_mode};
+        let wav = Sines::new("sync-hosted-pitch", &[(440.0, 2.0)]);
+        let mut p = song(vec![], vec![Clip::new(0, 384, 0, ClipSource::Channel(0))]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = wav.path();
+        // SYNC on: a realtime stretch fitted to 4 beats.
+        p.channels[0].sound.stretch = [((4.0 * 192.0) as f32).to_bits(), 0, 0, stretch_mode::STRETCH as u32];
+        let run = |p: &Project| {
+            let mut lib = SampleLibrary::new(None);
+            lib.resample_stretches = true;
+            let mut e = Engine::new(p, &mut lib, 48000, PlayMode::Song);
+            let log = Arc::new(std::sync::Mutex::new(TuneLog { tunes: true, ..TuneLog::default() }));
+            e.set_instrument(0, log.clone());
+            e.render_all(480);
+            let l = log.lock().unwrap();
+            (l.keys.clone(), l.tuned.clone())
+        };
+        assert_eq!(run(&p), (vec![(60, true), (60, false)], vec![]), "no pitch, no tuning");
+        // +11 semitones with SYNC on: the hosted sampler hears it as a tuning.
+        p.channels[0].pitch_cents = 1100;
+        let (keys, got) = run(&p);
+        assert_eq!(keys, [(60, true), (60, false)]);
+        assert_eq!(got.len(), 1, "SYNC on +11 st: the hosted sampler is tuned {got:?}");
+        assert!((got[0].1 - 11.0).abs() < 1e-3, "SYNC on +11 st: {got:?}");
+        // A manually stretched clip (resample) still ignores the pitch: the slider is dimmed for it (v0.13.24).
+        p.channels[0].sound.stretch = [((4.0 * 192.0) as f32).to_bits(), 0, 0, stretch_mode::RESAMPLE as u32];
+        assert_eq!(run(&p).1, Vec::<(u8, f32)>::new(), "resample stretch: no tuning");
+    }
+
+    // v0.13.34: the pitch knob moves while a SYNC'd clip sounds — the hosted sampler is retuned live, like the
+    // main-pitch test above, but through `pitch_cents` (the slider) rather than the main pitch.
+    #[test]
+    fn sync_pitch_reaches_a_hosted_audio_clip_live() {
+        use os_model::{Clip, ClipSource, stretch_mode};
+        let wav = Sines::new("sync-hosted-live", &[(440.0, 2.0)]);
+        let mut p = song(vec![], vec![Clip::new(0, 384, 0, ClipSource::Channel(0))]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = wav.path();
+        p.channels[0].sound.stretch = [((4.0 * 192.0) as f32).to_bits(), 0, 0, stretch_mode::STRETCH as u32];
+        let mut lib = SampleLibrary::new(None);
+        lib.resample_stretches = true;
+        let log = Arc::new(std::sync::Mutex::new(TuneLog { tunes: true, ..TuneLog::default() }));
+        let mut e = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
+        e.set_instrument(0, log.clone());
+        let mut out = Vec::new();
+        e.render_ticks(48, &mut out);
+        assert!(log.lock().unwrap().tuned.is_empty(), "pitch 0: no tuning");
+        p.channels[0].pitch_cents = 1100;
+        let mut e2 = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
+        e2.set_instrument(0, log.clone());
+        e2.continue_from(&mut e, &mut lib);
+        drop(e);
+        e2.render_ticks(48, &mut out);
+        assert_eq!(log.lock().unwrap().tuned, vec![(60, 11.0)]);
+    }
+
+
     // spec: audio/audio-clips.md "Starting inside a clip"
     #[test]
     fn playback_started_inside_an_audio_clip_plays_it_from_there() {
@@ -6797,6 +6876,42 @@ mod tests {
         assert!((f - 880.0).abs() < 4.0, "after the edit, same pass: {f} Hz");
         assert!(rms(&left(&out, 48000.0, 3.4, 3.6)) > 0.1, "the pass still runs to its 3.69 s end");
         assert!(rms(&left(&out, 48000.0, 3.8, 4.0)) < 0.01, "and no longer");
+    }
+
+    // v0.13.34: a pitch edit reaches a LOOPED clip's later passes live. The user's
+    // case (video 2026-12-04): a windowed hihat loop, SYNC on, pitch dragged -3 to
+    // +11 while playing — the sound never moved. The ringing pass follows the edit
+    // (sync_pitch_reaches_a_ringing_voice_live), but the next pass is a fresh
+    // trigger on the same key: it must play the copy stretched at the new pitch,
+    // not the one cached at the old pitch.
+    #[test]
+    fn sync_pitch_reaches_a_looped_clips_later_passes_live() {
+        use os_model::{Clip, ClipSource, stretch_mode};
+        let wav = Sines::new("sync-loop-live", &[(440.0, 2.0)]);
+        let mut clip = Clip::new(0, 2304, 0, ClipSource::Channel(0));
+        clip.window = Some((0.0, 2000.0));
+        let mut p = song(vec![], vec![clip]);
+        p.channels[0].kind = ChannelKind::AudioClip;
+        p.channels[0].sample_path = wav.path();
+        p.channels[0].sound.stretch = [((8.0 * 192.0) as f32).to_bits(), 0, 0, stretch_mode::STRETCH as u32];
+        let mut lib = SampleLibrary::new(None);
+        lib.resample_stretches = true;
+        let mut e = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
+        let mut out = Vec::new();
+        e.render_ticks(96, &mut out);
+        let f = hz(&left(&out, 48000.0, 0.1, 0.2), 48000.0);
+        assert!((f - 440.0).abs() < 4.0, "before the edit: {f} Hz");
+        p.channels[0].pitch_cents = 1200;
+        let mut e2 = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
+        e2.continue_from(&mut e, &mut lib);
+        e2.render_ticks(96 * 23, &mut out);
+        // The pass that was ringing when the edit landed follows it...
+        let f = hz(&left(&out, 48000.0, 0.6, 1.0), 48000.0);
+        assert!((f - 880.0).abs() < 4.0, "after the edit, same pass: {f} Hz");
+        // ...and so does the next pass over the sample (cycle 8 beats = 3.69 s).
+        let f = hz(&left(&out, 48000.0, 3.8, 4.2), 48000.0);
+        assert!((f - 880.0).abs() < 4.0, "after the edit, next pass: {f} Hz");
+        assert!(rms(&left(&out, 48000.0, 5.2, 5.4)) > 0.05, "the clip still runs to its 12-beat end");
     }
 
     // spec: audio/time-stretch.md "Trims"
