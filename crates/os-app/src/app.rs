@@ -7656,7 +7656,15 @@ impl App {
             pl::audio_clip_row(&self.state, c)
         })();
         if let Some(row) = row {
-            pl::toggle_clip_sync(&mut self.state, row);
+            // v0.13.35: the toggle only changed the model (`ch.sound.stretch`) — the live hosted
+            // Lemon Sampler kept the stretch mode it was created with (Resample), so its voices never
+            // got a realtime stretcher and the pitch knob's tuning became a playback rate: SYNC on or
+            // off, the tempo followed the pitch. The sampler takes the new stretch settings here, as
+            // a clip resize and the rack's stretch dialog already do.
+            if pl::toggle_clip_sync(&mut self.state, row).is_some() {
+                let sound = self.state.project.channels[row].sound;
+                self.plugins.set_sampler_stretch(row, &sound);
+            }
         }
     }
 
@@ -20836,6 +20844,141 @@ mod tests {
         assert_eq!(synced.stretch_mode(), os_model::stretch_mode::STRETCH, "only the method flips");
         assert!((pl::audio_speed(&app.state, src) - rate).abs() < 1e-6, "the rate at this tempo is unchanged");
         assert!(pl::clip_pitch_applies(&app.state, row), "and the pitch works again");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Tapping SYNC pushes the stretch to the clip's LIVE Lemon Sampler (v0.13.35): the toggle used
+    /// to change only the model, so the hosted sampler kept the Resample mode it was created with —
+    /// its voices never got a realtime stretcher and the pitch knob's tuning became a playback rate:
+    /// SYNC on or off, the tempo followed the pitch.
+    #[test]
+    fn sync_toggle_pushes_stretch_to_the_live_sampler() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_pill_hold_app(&mut c, "live");
+        app.plugins = crate::plugins::Plugins::default();
+        app.plugins.available = crate::plugins::builtin();
+        app.sync_samplers(None);
+        assert!(app.state.hosted_rows.contains(&row), "the clip's sampler is hosted");
+        let mode = |app: &App| {
+            let st = app.plugins.hosted[&row].plugin.lock().unwrap().save_state().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&st[8..]).unwrap();
+            v["params"]["ts_mode"]["i32"].as_i64().unwrap()
+        };
+        assert_eq!(mode(&app), 0, "a plain clip: the live sampler is Resample");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        assert_eq!(mode(&app), 1, "SYNC on: the live sampler takes Stretch");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(!pl::clip_sync_on(&app.state, row), "sync off");
+        assert_eq!(mode(&app), 0, "SYNC off: back to Resample");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Like `sync_pill_hold_app`, but the clip's sample is a 1 s 440 Hz sine, so a render of the
+    /// live sampler can be measured for pitch AND length.
+    fn sync_render_hold_app(c: &mut Canvas, tag: &str) -> (App, Rect, usize, std::path::PathBuf) {
+        use crate::playlist as pl;
+        let mut app = App::new(None);
+        app.state.z = vec![Win::Playlist];
+        app.paint(c, None);
+        pl::arr_mut(&mut app.state).clips.clear();
+        let wav = std::env::temp_dir().join(format!("os-app-sync-render-{tag}-{}.wav", std::process::id()));
+        let tone: Vec<f32> = (0..48000)
+            .flat_map(|i| {
+                let v = ((f64::from(i) * 440.0 * std::f64::consts::TAU / 48000.0).sin() * 0.5) as f32;
+                [v, v]
+            })
+            .collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48000, &tone).unwrap();
+        let ci = pl::add_audio_clip(&mut app.state, &wav.to_string_lossy(), 0, 0).expect("audio clip added");
+        frame(&mut app, c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[ci]);
+        let row = app.state.project.channels.len() - 1;
+        touch_tap(&mut app, c, body.cx(), body.cy());
+        app.state.playlist.last_clip = None;
+        let toggle = hit_rect(&app, &Action::ToggleClipPitch);
+        touch_tap(&mut app, c, toggle.cx(), toggle.cy());
+        let pill = hit_rect(&app, &Action::ClipSync);
+        (app, pill, row, wav)
+    }
+
+    /// Renders the live hosted sampler of `row` straight from its plugin instance: note on, then
+    /// a +7 st tune `tune_block` 10 ms blocks in, `total_blocks` blocks of 480 frames at 48 kHz.
+    /// Returns the left channel.
+    fn render_live_sampler(app: &App, row: usize, tune_block: usize, total_blocks: usize) -> Vec<f32> {
+        use os_engine::SharedInstrument;
+        let inst = app.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+        let mut i = inst.lock().unwrap();
+        i.note_on(0, 60, 0.8);
+        let mut out = Vec::new();
+        for b in 0..total_blocks {
+            if b == tune_block {
+                i.tune(0, 60, 7.0);
+            }
+            let (mut l, mut r) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+            i.process(48000, &mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    }
+
+    /// Dominant frequency of a sine window by rising zero crossings (the sampler dsp tests' `hz`).
+    fn zero_cross_hz(x: &[f32]) -> f64 {
+        let ups: Vec<usize> = x.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
+        if ups.len() < 2 {
+            return 0.0;
+        }
+        (ups.len() - 1) as f64 * 48000.0 / (ups[ups.len() - 1] - ups[0]) as f64
+    }
+
+    fn window_rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    /// v0.13.35: with SYNC on, a live +7 st tune of the hosted sampler moves only the pitch —
+    /// the user's "HANYA SUARA, tempo tetep sama". The 1 s 440 Hz sine, SYNC-fitted to its
+    /// natural length (1.0 s at the toggle tempo), tuned +7 at 0.1 s: ~659 Hz from 0.5 s on,
+    /// still sounding at 0.8–0.95 s, over at the fitted 1.0 s. Before the fix the toggle never
+    /// reached the live sampler (ts_mode stayed Resample), so the tune was a playback rate and
+    /// the voice ended at ~0.67 s — this test failed that way.
+    #[test]
+    fn sync_on_live_tune_shifts_pitch_without_moving_the_tempo() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, pill, row, wav) = sync_render_hold_app(&mut c, "on");
+        app.plugins = crate::plugins::Plugins::default();
+        app.plugins.available = crate::plugins::builtin();
+        app.sync_samplers(None);
+        assert!(app.plugins.load_sample(row, &wav.to_string_lossy()), "the sine is in the live sampler");
+        touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
+        assert!(pl::clip_sync_on(&app.state, row), "sync on");
+        let out = render_live_sampler(&app, row, 10, 130);
+        assert!(window_rms(&out[0..4800]) > 0.1, "the sine sounds before the tune");
+        let f = zero_cross_hz(&out[24000..43200]);
+        assert!((f - 440.0 * 2f64.powf(7.0 / 12.0)).abs() < 8.0, "tuned +7: {f} Hz");
+        assert!(window_rms(&out[38400..45600]) > 0.1, "SYNC on: still playing at 0.8-0.95 s, past the resample end");
+        assert!(window_rms(&out[52800..60000]) < 0.02, "over at the fitted length");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The control: without SYNC the same live +7 st tune moves the pitch AND the length
+    /// (resample) — the tune is a playback rate when no realtime stretcher runs. The 1 s
+    /// 440 Hz sine, tuned +7 at 0.1 s: ~659 Hz, over after ~0.67 s.
+    #[test]
+    fn sync_off_live_tune_shifts_pitch_and_tempo_together() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _pill, row, wav) = sync_render_hold_app(&mut c, "off");
+        app.plugins = crate::plugins::Plugins::default();
+        app.plugins.available = crate::plugins::builtin();
+        app.sync_samplers(None);
+        assert!(app.plugins.load_sample(row, &wav.to_string_lossy()), "the sine is in the live sampler");
+        let out = render_live_sampler(&app, row, 10, 130);
+        assert!(window_rms(&out[0..4800]) > 0.1, "the sine sounds before the tune");
+        let f = zero_cross_hz(&out[24000..31200]);
+        assert!((f - 440.0 * 2f64.powf(7.0 / 12.0)).abs() < 8.0, "tuned +7: {f} Hz");
+        assert!(window_rms(&out[38400..45600]) < 0.02, "SYNC off: over after the resampled length");
         let _ = std::fs::remove_file(&wav);
     }
 
