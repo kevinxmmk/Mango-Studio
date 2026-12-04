@@ -155,6 +155,15 @@ fn edit_menu(s: &State) -> Vec<PItem> {
     ]
 }
 
+/// Tap on empty grid with something copied (v0.13.36): Paste only, at the tapped tick.
+/// The full `grid_menu` is not used here: its Delete would wipe the whole channel when
+/// nothing is selected (`piano::targets`), too dangerous for as casual a gesture as a tap.
+pub fn paste_menu(s: &State, tick: u32, x: f32, y: f32) -> Popup {
+    let mut paste = item("Paste", NCmd::PasteAt(tick)).key("Ctrl+V");
+    paste.enabled = !s.piano.clipboard.is_empty();
+    Popup { x, y, items: vec![paste], sub: None, scroll: [0; 2] }
+}
+
 /// Right-click (long-press on touch) on the piano roll's grid: the selection's clipboard, pasted at the
 /// long-pressed tick.
 pub fn grid_menu(s: &State, tick: u32, x: f32, y: f32) -> Popup {

@@ -380,7 +380,67 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     if s.lane_menu {
         ui.scaled(super::popup_scale(ui.c.scale), |ui, k| lane_menu(ui, s, &l, k));
     }
+    paint_note_bar(ui, s, &l, &g, notes, ch, &sel);
     resize_zones(ui, s, Win::PianoRoll, outer);
+}
+
+/// The tap action bar (v0.13.36): Copy / Cut / Paste / Duplicate / Delete for the
+/// selected notes — the touch alternative to the long-press note menu, mirroring the
+/// playlist's clip bar (v0.13.18). The bar follows the selection (it is painted,
+/// never stored): five Ø44 px circles above the selection's bounding rect, below it
+/// when there is no room above, clamped to the screen. Same guards as the clip bar
+/// (no popup, no pitch dialog on top, piano roll in front), plus the Select tool:
+/// in other tools the selection is the tool's own business.
+fn paint_note_bar(ui: &mut Ui, s: &State, l: &Layout, g: &Geom, notes: &[Note], ch: Option<u16>, sel: &[usize]) {
+    use crate::piano::NoteBarAct;
+    if s.playlist.popup.is_some() || s.shown(Win::Pitch) || !s.in_front(Win::PianoRoll) {
+        return;
+    }
+    if !matches!(s.piano.tool, Tool::Select) || sel.is_empty() {
+        return;
+    }
+    // The selection's bounding rect, from the notes' own rects.
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for &i in sel {
+        if let Some(n) = notes.get(i).filter(|n| Some(n.channel) == ch).and_then(|n| g.note_rect(n)) {
+            x0 = x0.min(n.x);
+            x1 = x1.max(n.right());
+            y0 = y0.min(n.y);
+            y1 = y1.max(n.bottom());
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let t = ui.t;
+    const D: f32 = 44.0;
+    const GAP: f32 = 8.0;
+    let n = NoteBarAct::ALL.len() as f32;
+    let w = n * D + (n - 1.0) * GAP;
+    let (sw, sh) = ui.c.size();
+    let cx = ((x0 + x1) / 2.0).clamp(l.grid.x + w / 2.0, (l.grid.right() - w / 2.0).max(l.grid.x + w / 2.0));
+    let x0 = (cx - w / 2.0).clamp(4.0, (sw - w - 4.0).max(4.0));
+    let mut y = y0 - D - 6.0;
+    if y < l.grid.y + 4.0 {
+        y = y1 + 6.0;
+    }
+    y = y.min((sh - D - 4.0).max(4.0));
+    let paste_off = s.piano.clipboard.is_empty();
+    for (i, act) in NoteBarAct::ALL.into_iter().enumerate() {
+        let cx = x0 + D / 2.0 + i as f32 * (D + GAP);
+        let cy = y + D / 2.0;
+        let b = Rect::new(cx - D / 2.0, y, D, D);
+        let dim = act == NoteBarAct::Paste && paste_off;
+        let hov = ui.hit(b, Action::NoteBar(act), act.hint());
+        let face = if hov { t.glyph } else { t.s(0x2a3136) };
+        ui.c.fill_circle(cx, cy, D / 2.0, face);
+        ui.c.stroke_circle(cx, cy, D / 2.0, 1.0, t.text.with_alpha(90));
+        let font = Font::new(12);
+        let label = act.label();
+        let tw = ui.c.text_width(font, label);
+        let ink = if dim { t.text.with_alpha(110) } else { t.text };
+        ui.c.text(font, cx - tw / 2.0, y + (D - 12.0) / 2.0, ink, label);
+    }
 }
 
 /// Toolbar icons in the title bar (§2): the editing tools and undo; the menus and helpers that are not available yet

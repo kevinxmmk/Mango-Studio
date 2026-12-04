@@ -384,6 +384,10 @@ pub enum Action {
     /// A button of the playlist's tap action bar (FL Studio Mobile style): Copy, Delete,
     /// Snap, Edit, More... — the touch alternative to the long-press clip menu.
     ClipBar(crate::playlist::ClipBarAct),
+    /// A button of the piano roll's tap action bar (v0.13.36, FL Studio Mobile style):
+    /// Copy, Cut, Paste, Duplicate, Delete — the touch alternative to the long-press
+    /// note menu, mirroring the playlist's clip bar.
+    NoteBar(crate::piano::NoteBarAct),
     /// The toolbar's SYNC pill (v0.13.27, moved up from the pitch panel; v0.13.25): toggles tempo-follow for the
     /// selected audio clip's channel.
     ClipSync,
@@ -6610,6 +6614,7 @@ impl App {
                     | Action::PlPickAdd
                     | Action::PlPopup(_)
                     | Action::ClipBar(_)
+                    | Action::NoteBar(_)
                     | Action::ClipSync
                     | Action::RackSpeaker
                     | Action::RackLoop
@@ -7715,6 +7720,62 @@ impl App {
         self.invalidate();
     }
 
+    /// A button of the piano roll's tap action bar (v0.13.36): the touch
+    /// alternative to the long-press note menu, mirroring `clip_bar_act`. The bar
+    /// follows the note selection (it is painted, never stored), so the actions
+    /// take the current selection; Cut/Delete close the bar by emptying it.
+    fn note_bar_act(&mut self, act: crate::piano::NoteBarAct) {
+        use crate::piano as pn;
+        use crate::piano_tools::NCmd;
+        let Some(ch) = pn::channel(&self.state) else { return };
+        let sel = self.state.piano.selection(self.state.pattern, Some(ch));
+        if sel.is_empty() {
+            return;
+        }
+        let msg = match act {
+            pn::NoteBarAct::Copy => {
+                // Copy takes the selection (as Ctrl+C does); the bar stays: the
+                // next tap is usually on empty grid, to paste it.
+                let notes: Vec<os_model::Note> = {
+                    let n = pn::notes(&self.state);
+                    sel.iter().filter_map(|&i| n.get(i).copied()).collect()
+                };
+                let n = notes.len();
+                self.state.piano.clipboard = notes;
+                format!("Piano roll: copied {n} note{}", if n == 1 { "" } else { "s" })
+            }
+            pn::NoteBarAct::Cut => crate::piano_tools::run(self, NCmd::Cut).unwrap_or_else(|| "Piano roll: cut".into()),
+            pn::NoteBarAct::Paste => {
+                let clip = self.state.piano.clipboard.clone();
+                if clip.is_empty() {
+                    "Piano roll: paste: nothing copied".into()
+                } else {
+                    let at = pn::paste_tick(&self.state, &clip);
+                    pn::paste(&mut self.state, &clip, at);
+                    self.state.piano.dirty = true;
+                    "Piano roll: pasted".into()
+                }
+            }
+            pn::NoteBarAct::Duplicate => {
+                crate::piano_tools::run(self, NCmd::Duplicate);
+                self.state.piano.dirty = true;
+                "Piano roll: duplicated".into()
+            }
+            pn::NoteBarAct::Delete => {
+                let idx = pn::targets(&self.state);
+                if idx.is_empty() {
+                    "Piano roll: delete: nothing selected".into()
+                } else {
+                    pn::snapshot_as(&mut self.state, "Piano roll delete note");
+                    pn::delete(&mut self.state, idx);
+                    "Piano roll: deleted".into()
+                }
+            }
+        };
+        self.state.message = Some(msg);
+        self.invalidate();
+    }
+
     pub fn mouse_up(&mut self) {
         self.hold = None;
         self.shift_clone = false;
@@ -7822,6 +7883,24 @@ impl App {
             Some(Drag::Touch) => self.touch_hold(None),
             Some(Drag::BarEdge { .. }) => self.state.piano.bar_span = None,
             Some(Drag::ThemeKnob { .. } | Drag::PickSv(_) | Drag::PickHue(_)) => self.theme_store(),
+            Some(Drag::Marquee { x0, y0, .. }) => {
+                // A touch tap on empty grid (the finger barely moved, and the lift
+                // is not a long-press's): with something copied, the Paste menu at
+                // the tapped tick — the playlist's empty-grid tap (v0.13.18). A mouse
+                // tap and an empty clipboard do nothing: the tap only deselected.
+                // The menu is Paste only: the full grid menu's Delete would wipe
+                // the whole channel when nothing is selected (`piano::targets`).
+                if self.touch_press && !self.touch_right && !self.state.piano.clipboard.is_empty() {
+                    let slop = self.touch_slop();
+                    if (self.mouse.0 - x0).abs() <= slop && (self.mouse.1 - y0).abs() <= slop {
+                        if let Some(g) = self.piano_geom() {
+                            let t = crate::piano_snap::place(&self.state, &g, g.tick_at(self.mouse.0), self.alt);
+                            let (x, y) = self.mouse;
+                            self.state.playlist.popup = Some(crate::piano_tools::paste_menu(&self.state, t, x, y));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         if had_overlay {
@@ -9191,13 +9270,14 @@ impl App {
                     return;
                 }
                 Tool::Select if note.is_none() => {
-                    // A finger's drag on empty grid with nothing selected scrolls the view
-                    // (v0.13.31 — the scroll bars are gone, so the finger scrolls instead); with a
-                    // selection, or the mouse, it marquees as before.
-                    if self.touch_press && s.piano.selection(s.pattern, Some(ch)).is_empty() {
-                        self.start_scroll_drag(&[Scroll::PianoX, Scroll::PianoY]);
-                        return;
-                    }
+                    // A drag on empty grid marquees — for touch too (v0.13.36). The
+                    // v0.13.31 scroll branch sent a finger's drag to `start_scroll_drag`
+                    // whenever nothing was selected, which made marquee unreachable for
+                    // touch and note copy-paste with it (the video of 2026-12-04 shows
+                    // the drag scrolling instead of selecting). Touch scroll in the
+                    // piano roll is the two-finger pan (`pan_by`); the mouse is
+                    // unchanged (it marqueed already). The playlist keeps its
+                    // one-finger scroll: its clip bar already solves clip copy-paste.
                     let base = if self.ctrl { s.piano.selection(s.pattern, Some(ch)) } else { Vec::new() };
                     s.piano.select(s.pattern, ch, base.clone());
                     self.drag = Some(Drag::Marquee { x0: x, y0: y, base });
@@ -9480,6 +9560,9 @@ impl App {
         if self.playlist_act(&a, false) {
             return;
         }
+        if let Action::NoteBar(act) = a {
+            return self.note_bar_act(act);
+        }
         if self.picker_act(&a) || self.browser_act(&a) {
             return;
         }
@@ -9510,7 +9593,8 @@ impl App {
         match a {
             Action::PianoGrid | Action::PianoNote(_) | Action::PianoNoteHandle(_) | Action::PianoGhostNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
             // The tap action bar and the toolbar's SYNC pill: handled in `playlist_act` before this match.
-            Action::ClipBar(_) | Action::ClipSync => {}
+            // The piano roll's note bar: handled just above, like the clip bar.
+            Action::ClipBar(_) | Action::NoteBar(_) | Action::ClipSync => {}
             Action::PianoTool(t) => {
                 s.piano.tool = t;
                 s.piano.overlay = None;
@@ -19884,10 +19968,13 @@ mod tests {
         assert_eq!(mine(&app)[0].position, orig.position + 24, "the move survives the long-press");
     }
 
-    /// A finger's drag on empty piano-roll grid in Select mode, with nothing selected, scrolls
-    /// the view instead of marqueing (v0.13.31 — the scroll bars are gone, so the finger scrolls).
+    /// A finger's drag on empty piano-roll grid in Select mode marquees (v0.13.36),
+    /// instead of scrolling the view as v0.13.31 made it do: the scroll branch stole
+    /// the drag, so marquee — and note copy-paste with it — was unreachable for touch.
+    /// Touch scroll in the piano roll is the two-finger pan (`pan_by`); the playlist
+    /// keeps its one-finger scroll (its clip bar already solves clip copy-paste).
     #[test]
-    fn touch_drag_on_empty_piano_grid_in_select_scrolls_the_view() {
+    fn touch_drag_on_empty_piano_grid_in_select_marquees_instead_of_scrolling() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.z = vec![Win::PianoRoll];
@@ -19898,9 +19985,269 @@ mod tests {
         let (x0, y0) = (g.x_of(10.0), g.y_of(60) + 8.0);
         let (sx0, sy0) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
         touch_drag(&mut app, &mut c, x0, y0, x0 - 100.0, y0 - 50.0);
-        assert!(app.scroll_get(Scroll::PianoX) > sx0, "dragging left scrolls right");
-        assert!(app.scroll_get(Scroll::PianoY) > sy0, "dragging up scrolls down");
-        assert!(app.state.playlist.popup.is_none(), "a scroll drag opens no menu");
+        assert_eq!(app.scroll_get(Scroll::PianoX), sx0, "a marquee drag does not scroll");
+        assert_eq!(app.scroll_get(Scroll::PianoY), sy0, "a marquee drag does not scroll");
+        assert!(app.state.playlist.popup.is_none(), "a marquee drag opens no menu");
+    }
+
+    /// Tap one of the piano roll's note bar buttons: the bar paints its hits in a frame, then a
+    /// plain click on the button's centre.
+    fn click_note_bar(app: &mut App, c: &mut Canvas, act: crate::piano::NoteBarAct) {
+        frame(app, c, None);
+        let r = hit_rect(app, &Action::NoteBar(act));
+        click(app, c, r);
+    }
+
+    /// The piano roll's tap action bar (v0.13.36, FL Studio Mobile style): tap a note
+    /// in Select and the bar offers Copy / Cut / Paste / Duplicate / Delete. Copy then
+    /// Paste lands an identical note at the play-start marker, Cut takes it back (and the
+    /// tap on empty grid pastes it back through the Paste menu), and each is one undo step.
+    /// The bar is the touch alternative to the long-press note menu.
+    #[test]
+    fn note_bar_copy_paste_cut_duplicate_delete() {
+        use crate::piano::NoteBarAct;
+        use crate::piano_tools::NCmd;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        app.state.piano.tool = Tool::Select;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state).unwrap();
+        let mine = |app: &App| -> Vec<(u32, u32, u16)> {
+            let mut v: Vec<_> = piano::notes(&app.state).iter().filter(|n| n.channel == ch).map(|n| (n.position, n.length, n.key)).collect();
+            v.sort();
+            v
+        };
+        let put = |app: &mut App, notes: &[(u32, u32, u16)]| {
+            let p = piano::pattern_mut(&mut app.state);
+            p.notes.retain(|n| n.channel != ch);
+            for &(pos, length, key) in notes {
+                p.notes.push(Note { length, key, ..Note::step(ch, pos) });
+            }
+            p.notes.sort_by_key(|n| n.position);
+            app.state.piano.clear_selection();
+        };
+        put(&mut app, &[(0, 96, 60), (96, 48, 64)]);
+        frame(&mut app, &mut c, None);
+        // Tap the first note: it is selected, and the bar paints its Copy hit.
+        let g = app.piano_geom().unwrap();
+        let row = |k: i32| g.y_of(k) + 8.0;
+        touch_tap(&mut app, &mut c, g.x_of(10.0), row(60));
+        assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)), vec![0], "tap selects the note");
+        assert!(app.hits.iter().any(|h| matches!(h.action, Action::NoteBar(_))), "a selected note paints the bar");
+        // Copy, then Paste: an identical note lands at the play-start marker (tick 0 here,
+        // the first note's bar), and the pasted note is the selection.
+        click_note_bar(&mut app, &mut c, NoteBarAct::Copy);
+        assert_eq!(app.state.piano.clipboard.len(), 1, "Copy fills the clipboard");
+        click_note_bar(&mut app, &mut c, NoteBarAct::Paste);
+        assert_eq!(mine(&app), vec![(0, 96, 60), (0, 96, 60), (96, 48, 64)], "the pasted note, identical");
+        assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)).len(), 1, "the paste is selected");
+        assert!(piano::undo(&mut app.state), "one undo step");
+        assert_eq!(mine(&app), vec![(0, 96, 60), (96, 48, 64)], "the paste undoes");
+        // Cut the second note (the bar closes with the empty selection), then tap empty
+        // grid: the Paste menu opens, and clicking it puts the cut note back at the tap.
+        // Repaint after the undo: the hits are from the three-note paint before it, and the
+        // tap would take the stale PianoNote(2) for the second note.
+        frame(&mut app, &mut c, None);
+        touch_tap(&mut app, &mut c, g.x_of(100.0), row(64));
+        assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)), vec![1], "tap selects the second note");
+        click_note_bar(&mut app, &mut c, NoteBarAct::Cut);
+        assert_eq!(mine(&app), vec![(0, 96, 60)], "Cut removes the note");
+        assert_eq!(app.state.piano.clipboard.len(), 1, "Cut fills the clipboard too");
+        touch_tap(&mut app, &mut c, g.x_of(300.0), row(60));
+        let pop = app.state.playlist.popup.clone().expect("a tap with a copy opens the Paste menu");
+        assert_eq!(pop.items.len(), 1, "Paste only");
+        assert_eq!(pop.items[0].label, "Paste");
+        let at = match &pop.items[0].cmd {
+            crate::playlist::Cmd::Piano(NCmd::PasteAt(t)) => *t,
+            other => panic!("the Paste item pastes at the tapped tick, got {other:?}"),
+        };
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::PlPopup(0));
+        click(&mut app, &mut c, r);
+        assert!(app.state.playlist.popup.is_none(), "the menu closes after the paste");
+        assert!(mine(&app).contains(&(at, 48, 64)), "the cut note lands at the tapped tick {at}");
+        assert!(piano::undo(&mut app.state), "one undo step");
+        assert_eq!(mine(&app), vec![(0, 96, 60)], "the paste undoes");
+        assert!(piano::undo(&mut app.state), "one undo step");
+        assert_eq!(mine(&app), vec![(0, 96, 60), (96, 48, 64)], "the cut undoes");
+        frame(&mut app, &mut c, None);
+        // Duplicate the first note: a copy right after it.
+        touch_tap(&mut app, &mut c, g.x_of(10.0), row(60));
+        click_note_bar(&mut app, &mut c, NoteBarAct::Duplicate);
+        assert_eq!(mine(&app), vec![(0, 96, 60), (96, 48, 64), (96, 96, 60)], "the duplicate, right after the original");
+        assert!(piano::undo(&mut app.state), "one undo step");
+        assert_eq!(mine(&app), vec![(0, 96, 60), (96, 48, 64)], "the duplicate undoes");
+        frame(&mut app, &mut c, None);
+        // Delete the first note: it goes, the bar closes, one undo brings it back.
+        touch_tap(&mut app, &mut c, g.x_of(10.0), row(60));
+        click_note_bar(&mut app, &mut c, NoteBarAct::Delete);
+        assert_eq!(mine(&app), vec![(96, 48, 64)], "Delete removes the note");
+        assert!(app.state.piano.selection(app.state.pattern, Some(ch)).is_empty(), "the bar closes with the selection");
+        assert!(piano::undo(&mut app.state), "one undo step");
+        assert_eq!(mine(&app), vec![(0, 96, 60), (96, 48, 64)], "the delete undoes");
+    }
+
+    /// A touch drag on empty grid in Select marquees the notes it crosses (v0.13.36):
+    /// the bar then copies the whole marquee, and Paste lands all of them.
+    #[test]
+    fn touch_marquee_selects_several_notes_for_the_bar() {
+        use crate::piano::NoteBarAct;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        app.state.piano.tool = Tool::Select;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state).unwrap();
+        let put = |app: &mut App, notes: &[(u32, u32, u16)]| {
+            let p = piano::pattern_mut(&mut app.state);
+            p.notes.retain(|n| n.channel != ch);
+            for &(pos, length, key) in notes {
+                p.notes.push(Note { length, key, ..Note::step(ch, pos) });
+            }
+            p.notes.sort_by_key(|n| n.position);
+            app.state.piano.clear_selection();
+        };
+        put(&mut app, &[(0, 96, 60), (96, 48, 64), (192, 96, 67)]);
+        frame(&mut app, &mut c, None);
+        let g = app.piano_geom().unwrap();
+        // Drag a marquee across the first two notes' rows (keys 60–64), short of the third (key 67).
+        // The start is just inside the grid (x_of(0) is the grid's left edge; left of it are the keys).
+        touch_drag(&mut app, &mut c, g.x_of(0.0) + 2.0, g.y_of(64) - 4.0, g.x_of(150.0), g.y_of(60) + 22.0);
+        assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)).len(), 2, "the marquee takes the first two notes");
+        // Copy + Paste: both land again at the play-start marker.
+        click_note_bar(&mut app, &mut c, NoteBarAct::Copy);
+        click_note_bar(&mut app, &mut c, NoteBarAct::Paste);
+        let mut v: Vec<_> = piano::notes(&app.state).iter().filter(|n| n.channel == ch).map(|n| (n.position, n.length, n.key)).collect();
+        v.sort();
+        assert_eq!(v, vec![(0, 96, 60), (0, 96, 60), (96, 48, 64), (96, 48, 64), (192, 96, 67)], "both copied notes pasted");
+    }
+
+    /// A touch tap on empty grid with something copied opens the Paste menu at the
+    /// tapped tick (v0.13.36); with an empty clipboard it opens nothing — the tap only
+    /// deselects. The menu is Paste only: the full grid menu's Delete would wipe the
+    /// whole channel when nothing is selected.
+    #[test]
+    fn touch_tap_on_empty_piano_grid_with_a_copy_opens_the_paste_menu() {
+        use crate::piano::NoteBarAct;
+        use crate::piano_tools::NCmd;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        app.state.piano.tool = Tool::Select;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state).unwrap();
+        let put = |app: &mut App, notes: &[(u32, u32, u16)]| {
+            let p = piano::pattern_mut(&mut app.state);
+            p.notes.retain(|n| n.channel != ch);
+            for &(pos, length, key) in notes {
+                p.notes.push(Note { length, key, ..Note::step(ch, pos) });
+            }
+            p.notes.sort_by_key(|n| n.position);
+            app.state.piano.clear_selection();
+        };
+        put(&mut app, &[(0, 96, 60)]);
+        frame(&mut app, &mut c, None);
+        let g = app.piano_geom().unwrap();
+        let row = |k: i32| g.y_of(k) + 8.0;
+        // Empty clipboard: the tap deselects and opens nothing.
+        touch_tap(&mut app, &mut c, g.x_of(300.0), row(60));
+        assert!(app.state.playlist.popup.is_none(), "an empty clipboard opens no menu");
+        // Copy the note, then tap empty grid: the Paste menu opens at the tapped tick.
+        touch_tap(&mut app, &mut c, g.x_of(10.0), row(60));
+        click_note_bar(&mut app, &mut c, NoteBarAct::Copy);
+        touch_tap(&mut app, &mut c, g.x_of(300.0), row(60));
+        let pop = app.state.playlist.popup.clone().expect("a tap with a copy opens the menu");
+        assert_eq!(pop.items.len(), 1, "Paste only");
+        assert_eq!(pop.items[0].label, "Paste");
+        assert!(pop.items[0].enabled, "something is copied");
+        let at = match &pop.items[0].cmd {
+            crate::playlist::Cmd::Piano(NCmd::PasteAt(t)) => *t,
+            other => panic!("the Paste item pastes at the tapped tick, got {other:?}"),
+        };
+        // Clicking the menu item pastes the note there.
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::PlPopup(0));
+        click(&mut app, &mut c, r);
+        assert!(app.state.playlist.popup.is_none(), "the menu closes after the paste");
+        let v: Vec<_> = piano::notes(&app.state).iter().filter(|n| n.channel == ch).map(|n| (n.position, n.length, n.key)).collect();
+        assert!(v.contains(&(at, 96, 60)), "the note lands at the tapped tick {at}");
+        // The clipboard belongs to the piano state, not the pattern: switch to an empty
+        // pattern 2 and the same tap pastes the note there, leaving pattern 1 alone.
+        app.state.project.patterns.push(os_model::Pattern { number: 2, ..Default::default() });
+        app.state.pattern = 2;
+        frame(&mut app, &mut c, None);
+        touch_tap(&mut app, &mut c, g.x_of(300.0), row(60));
+        let pop = app.state.playlist.popup.clone().expect("a tap in the new pattern opens the Paste menu");
+        assert_eq!(pop.items.len(), 1, "Paste only");
+        let at2 = match &pop.items[0].cmd {
+            crate::playlist::Cmd::Piano(NCmd::PasteAt(t)) => *t,
+            other => panic!("the Paste item pastes at the tapped tick, got {other:?}"),
+        };
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::PlPopup(0));
+        click(&mut app, &mut c, r);
+        let v2: Vec<_> = piano::notes(&app.state).iter().filter(|n| n.channel == ch).map(|n| (n.position, n.length, n.key)).collect();
+        assert_eq!(v2, vec![(at2, 96, 60)], "the note lands in pattern 2");
+        app.state.pattern = 1;
+        let v1: Vec<_> = piano::notes(&app.state).iter().filter(|n| n.channel == ch).map(|n| (n.position, n.length, n.key)).collect();
+        assert_eq!(v1.len(), 2, "pattern 1 keeps its two notes");
+    }
+
+    /// The note bar's guards (v0.13.36, mirroring the clip bar's `clip_bar_live`):
+    /// no bar when nothing is selected, when the tool is not Select, or while a popup
+    /// is open; and Paste with an empty clipboard does nothing.
+    #[test]
+    fn note_bar_guards() {
+        use crate::piano::NoteBarAct;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        app.state.piano.tool = Tool::Select;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state).unwrap();
+        let put = |app: &mut App, notes: &[(u32, u32, u16)]| {
+            let p = piano::pattern_mut(&mut app.state);
+            p.notes.retain(|n| n.channel != ch);
+            for &(pos, length, key) in notes {
+                p.notes.push(Note { length, key, ..Note::step(ch, pos) });
+            }
+            p.notes.sort_by_key(|n| n.position);
+            app.state.piano.clear_selection();
+        };
+        put(&mut app, &[(0, 96, 60)]);
+        frame(&mut app, &mut c, None);
+        let has_bar = |app: &App| app.hits.iter().any(|h| matches!(h.action, Action::NoteBar(_)));
+        assert!(!has_bar(&app), "no selection, no bar");
+        // Select the note directly: the bar paints.
+        app.state.piano.select(app.state.pattern, ch, vec![0]);
+        frame(&mut app, &mut c, None);
+        assert!(has_bar(&app), "a selection paints the bar");
+        // Another tool: the bar is gone (the selection is the tool's own business).
+        app.state.piano.tool = Tool::Draw;
+        frame(&mut app, &mut c, None);
+        assert!(!has_bar(&app), "no bar outside Select");
+        app.state.piano.tool = Tool::Select;
+        // A popup open: the bar is gone.
+        frame(&mut app, &mut c, None);
+        app.state.playlist.popup = Some(crate::piano_tools::grid_menu(&app.state, 0, 100.0, 100.0));
+        frame(&mut app, &mut c, None);
+        assert!(!has_bar(&app), "no bar under a popup");
+        app.state.playlist.popup = None;
+        // Paste with an empty clipboard: nothing happens.
+        frame(&mut app, &mut c, None);
+        assert!(has_bar(&app), "the bar is back");
+        app.act(Action::NoteBar(NoteBarAct::Paste));
+        assert_eq!(piano::notes(&app.state).iter().filter(|n| n.channel == ch).count(), 1, "nothing pasted");
+        assert!(app.state.piano.clipboard.is_empty(), "the clipboard stays empty");
     }
 
     /// A finger's drag on empty playlist grid in Select mode, with nothing selected, scrolls

@@ -47,6 +47,44 @@ impl Tool {
     }
 }
 
+/// A button of the piano roll's tap action bar (v0.13.36, FL Studio Mobile style):
+/// Copy, Cut, Paste, Duplicate, Delete — the touch alternative to the long-press
+/// note menu, mirroring the playlist's clip bar (v0.13.18). The bar follows the
+/// note selection; it is painted, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteBarAct {
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Delete,
+}
+
+impl NoteBarAct {
+    /// The bar's buttons, left to right.
+    pub const ALL: [NoteBarAct; 5] = [NoteBarAct::Copy, NoteBarAct::Cut, NoteBarAct::Paste, NoteBarAct::Duplicate, NoteBarAct::Delete];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NoteBarAct::Copy => "Copy",
+            NoteBarAct::Cut => "Cut",
+            NoteBarAct::Paste => "Paste",
+            NoteBarAct::Duplicate => "Dupl.",
+            NoteBarAct::Delete => "Delete",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            NoteBarAct::Copy => "Copy the selected notes (tap empty grid to paste them)",
+            NoteBarAct::Cut => "Cut the selected notes",
+            NoteBarAct::Paste => "Paste the copied notes at the play-start marker",
+            NoteBarAct::Duplicate => "Duplicate the selected notes right after themselves",
+            NoteBarAct::Delete => "Delete the selected notes",
+        }
+    }
+}
+
 /// A note's type: a plain note, a slide note (flags bit 0x0008: it makes no sound and glides the channel's sounding
 /// voices) or a note with its own portamento switch (byte 19, value 16; spec: flp/events/patterns.md note flags,
 /// audio/note-rules.md). The Draw and Paint tools make new notes of the type the Note properties menu chose, a held
