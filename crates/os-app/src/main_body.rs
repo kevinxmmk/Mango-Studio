@@ -271,14 +271,30 @@ fn auto_density(h: f64) -> f64 {
 
 /// The UI's scale (device pixels per logical one) on a monitor whose own is `system`: Settings > General > Display >
 /// Main GUI scaling follows the monitor's resolution (Auto), keeps its scale (System) or replaces it with a percentage
-/// (spec: ui/ui-scaling.md §1).
+/// (spec: ui/ui-scaling.md §1). A set UI scale bar (v0.13.32) wins over the choice: it is the newer, more specific
+/// control, and it can reach any DPI (450 DPI is 281 %, which no percentage choice offers).
 pub(crate) fn gui_scale(system: f64) -> f64 {
+    if let Some(dpi) = crate::ui_scale::stored() {
+        return crate::ui_scale::scale(dpi);
+    }
     let choice = prefs::choice(&prefs::MAIN_GUI_SCALING);
     if choice == "Auto" {
-        return system * auto_density(f64::from(SCREEN_H.load(std::sync::atomic::Ordering::Relaxed)));
+        let s = system * auto_density(f64::from(SCREEN_H.load(std::sync::atomic::Ordering::Relaxed)));
+        #[cfg(target_os = "android")]
+        return android_auto_cap(s);
+        #[cfg(not(target_os = "android"))]
+        return s;
     }
     let pct = choice.strip_suffix('%').and_then(|p| p.parse::<f64>().ok());
     pct.map_or(system, |p| p / 100.0)
+}
+
+/// Auto's cap on Android (v0.13.32): the scale never exceeds 450 DPI — a phone at 500 DPI behaves like 450 DPI
+/// (smooth) until the user raises the UI scale bar. Pure, so host tests can call it; the `cfg` gate is at the call
+/// site in `gui_scale`, so desktop Auto is untouched.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_auto_cap(s: f64) -> f64 {
+    s.min(crate::ui_scale::scale(crate::ui_scale::DEFAULT_DPI))
 }
 
 /// The main window's UI scale: its monitor's, or the one chosen (`gui_scale`). Read at every event and paint, so a new
@@ -1986,6 +2002,25 @@ mod tests {
     fn auto_scaling_follows_the_monitor_height() {
         let got: Vec<f64> = [0.0, 768.0, 1080.0, 1260.0, 1440.0, 2160.0].map(auto_density).to_vec();
         assert_eq!(got, [1.0, 1.0, 1.0, 0.925, 0.85, 0.85]);
+    }
+
+    /// The UI scale bar (v0.13.32): when set, it wins over Main GUI scaling whatever the choice says; unset, the
+    /// choice rules as before.
+    #[test]
+    fn ui_scale_bar_wins_over_main_gui_scaling() {
+        crate::ui_scale::set(450);
+        for i in 0..prefs::MAIN_GUI_SCALING.choices.len() {
+            prefs::set_choice(&prefs::MAIN_GUI_SCALING, i);
+            assert_eq!(gui_scale(1.5), 2.8125, "the bar set: the combo is ignored");
+        }
+        crate::ui_scale::clear();
+        prefs::set_choice(&prefs::MAIN_GUI_SCALING, 0);
+    }
+
+    /// Auto's Android cap (v0.13.32): 500 DPI behaves like 450 DPI, 450 stays, lower is untouched.
+    #[test]
+    fn android_auto_cap_limits_the_scale_to_450_dpi() {
+        assert_eq!((android_auto_cap(3.125), android_auto_cap(2.8125), android_auto_cap(2.0)), (2.8125, 2.8125, 2.0));
     }
 }
 

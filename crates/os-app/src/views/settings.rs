@@ -80,6 +80,9 @@ pub enum SAct {
     /// General ▸ Display's PPI ruler: a press starts a drag of its end (`App::ppi_press`), the wheel steps it
     /// (`App::ppi_wheel`).
     Ppi,
+    /// General ▸ Display's UI scale bar: a press starts a drag of its fill (`App::ui_scale_press`), the wheel steps
+    /// it (`App::ui_scale_wheel`); its Auto button clears it (`App::ui_scale_clear`).
+    UiScale,
     /// Settings > MIDI's own controls (`super::midi_page`, `App::midi_page_act`).
     Midi(super::midi_page::MAct),
     /// File ▸ Browser extra search folders: row i's folder button (`App::search_folder_pick`).
@@ -102,6 +105,9 @@ pub struct WavePicker {
 
 /// The rolling sampler's wave colour row's label (`crate::prefs::rolling_wave_color`).
 pub const WAVE_COLOUR: &str = "Wave colour";
+
+/// The UI scale bar's Auto button: back to following Main GUI scaling (`App::ui_scale_clear`).
+pub const UI_SCALE_AUTO: &str = "Auto";
 
 /// The Info page's text boxes: the project's credits (spec: ui/settings.md "Info", flp/events/project-info.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +549,8 @@ pub enum Row {
     InfoFooter(Vec<String>),
     /// General ▸ Display's PPI ruler (`crate::ppi`, `ppi_ruler`).
     Ppi,
+    /// General ▸ Display's UI scale bar (`crate::ui_scale`, `ui_scale_bar`).
+    UiScale,
     /// Project ▸ Data folder's Rename button, folder button and path (`super::data_folder`).
     DataFolder,
     /// File ▸ FL Studio factory content folder's Reset button, folder button and path (`super::factory_folder`).
@@ -820,6 +828,11 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                 txt("Define 1 inch / 2.54 cm or set display's PPI"),
                 Text(crate::ppi::label(crate::ppi::ppi(s.display_scale), s.display_scale), true),
                 Ppi,
+                // UI scale in DPI (v0.13.32): a bar like the PPI ruler, but it sets the UI's scale — 450 DPI is the
+                // smooth one on a phone, 500 DPI the bigger-looking one; Auto follows Main GUI scaling.
+                txt("UI scale in DPI — drag the bar, or turn the mouse wheel"),
+                Text(crate::ui_scale::label(s.display_scale), true),
+                UiScale,
                 combo("Main", 64.0, "Pop-ups scaling"),
                 combo("Main", 64.0, "Toolbars scaling"),
                 combo("Off", 64.0, "Transparent windows"),
@@ -1106,7 +1119,7 @@ fn row_h(r: &Row) -> f32 {
         Row::Check(..) | Row::Check2(..) | Row::Off(..) => 21.0,
         Row::Combo(..) | Row::Value(..) | Row::ValueR(..) => 27.0,
         Row::Buttons(..) => 36.0,
-        Row::Slider(..) | Row::Ppi => 28.0,
+        Row::Slider(..) | Row::Ppi | Row::UiScale => 28.0,
         Row::List(c, _, n) => (if c.iter().any(|c| !c.0.is_empty()) { 18.0 } else { 0.0 }) + 17.0 * *n as f32 + 10.0,
         Row::Text(_, dim) => if *dim { 16.0 } else { 20.0 },
         Row::Big(_) => 28.0,
@@ -1907,6 +1920,7 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
         }
         Row::Folders(list) => folders(ui, list, Rect::new(x0 - 4.0, y + 2.0, g.w - 16.0, h - 6.0)),
         Row::Ppi => ppi_ruler(ui, s, x0, cy),
+        Row::UiScale => ui_scale_bar(ui, x0, cy),
         Row::SearchFolders(_) => search_folders(ui, s, Rect::new(x0 - 4.0, y + 2.0, g.w - 16.0, h - 6.0)),
         Row::Prefer(cur) => prefer(ui, *cur, x0, y, ty),
         Row::Table => table(ui, s, Rect::new(x0 - 4.0, y + 2.0, g.w - 16.0, h - 4.0)),
@@ -2352,6 +2366,43 @@ fn ppi_ruler(ui: &mut Ui, s: &State, x: f32, cy: f32) {
         (true, true) => t.accent,
     };
     ui.c.fill_rrect(Rect::new(x, track.y, f32::from(n + 1) * px, track.h), 3.0, col);
+}
+
+/// General ▸ Display's UI scale bar from `x` (the page's left margin), centred a little above `cy` (v0.13.32):
+/// like the PPI ruler, a dark track as long as the DPI range (240..=560) in device pixels, with ticks under it
+/// every 100 DPI, filled from its left end up to the current DPI (+1 for the rounded end), grey at rest and
+/// orange (Lemon: the accent) while the mouse is over the bar or drags it; an Auto button to its right clears
+/// the setting so the UI follows Main GUI scaling again. The hit covers the whole 28 px row, for a finger.
+fn ui_scale_bar(ui: &mut Ui, x: f32, cy: f32) {
+    let t = ui.t;
+    // Logical px per device px.
+    let px = 1.0 / ui.c.scale.max(0.01);
+    let dpi = crate::ui_scale::current_dpi(ui.c.scale);
+    let track = Rect::new(x, cy - 6.0, f32::from(crate::ui_scale::MAX - crate::ui_scale::MIN) * px, 6.0);
+    let a = Action::Settings(SAct::UiScale);
+    let hit = Rect::new(track.x - 4.0, cy - 14.0, track.w + 8.0, 28.0);
+    let hov = ui.hit(hit, a.clone(), "UI scale: drag, or turn the mouse wheel; Auto follows the system again");
+    let active = hov || ui.held(&a);
+    ui.c.fill_rrect(track, 3.0, t.s(0x161819));
+    for d in [300u16, 400, 500] {
+        let tx = x + f32::from(d - crate::ui_scale::MIN) * px;
+        ui.c.fill_rect(Rect::new(tx - px, track.bottom() + 2.0, px, 4.0), t.text_dim);
+    }
+    let col = match (active, super::lemon(ui)) {
+        (false, _) => t.tx(0xb9bfc3),
+        (true, false) => t.h(0xffbc40),
+        (true, true) => t.accent,
+    };
+    ui.c.fill_rrect(Rect::new(x, track.y, f32::from(dpi - crate::ui_scale::MIN + 1) * px, track.h), 3.0, col);
+    // The Auto button: back to following Main GUI scaling.
+    let b = Rect::new(track.right() + 12.0, cy - 10.0, 56.0, 20.0);
+    let hov = ui.hit(b, Action::Settings(SAct::Button(UI_SCALE_AUTO)), "");
+    if super::lemon(ui) {
+        lk::outlined(ui.c, b, lk::r_btn(t), t.s(0x161819), lk::face(t.s(0x2a2d2f), kit::State::hover(hov)));
+    } else {
+        kit::bordered(ui.c, b, 2.0, t.s(0x161819), kit::face(t.s(0x212425), kit::State::hover(hov)));
+    }
+    ui.c.text_center(Font::new(13), b, if hov { t.glyph } else { t.text }, UI_SCALE_AUTO);
 }
 
 /// A slider's track `tr` filled up to `v` (0..=1) and its handle there, centred on `cy`.

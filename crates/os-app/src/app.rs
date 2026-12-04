@@ -1046,6 +1046,8 @@ pub enum Drag {
     PrefSlider { label: &'static str, x: f32, w: f32 },
     /// General ▸ Display's PPI ruler, pressed at `x0` while it showed `n0` (`crate::ppi::dragged`).
     Ppi { x0: f32, n0: u16 },
+    /// General ▸ Display's UI scale bar, pressed at `x0` while it showed `n0` (`crate::ui_scale::dragged`).
+    UiScale { x0: f32, n0: u16 },
     /// Theme ▸ Adjustments knob `i`, pressed at height `y0` at position `p0` (`crate::theme_adjust`).
     ThemeKnob { i: usize, y0: f32, p0: f32 },
     /// The colour picker's saturation / brightness square and hue strip (their rects).
@@ -4655,6 +4657,11 @@ impl App {
         self.has_damage()
     }
 
+    /// The UI scale the last paint used (device px per logical one): the UI scale bar shows this while unset.
+    pub(crate) fn px_scale(&self) -> f32 {
+        self.px_scale
+    }
+
     /// Paint the whole frame (`damage` None) or just the damaged rect.
     pub fn paint(&mut self, canvas: &mut Canvas, damage: Option<Rect>) {
         self.paint_region(canvas, damage.as_ref().map(std::slice::from_ref));
@@ -5733,6 +5740,8 @@ impl App {
             SAct::Midi(m) => return self.midi_page_act(m),
             SAct::Button(views::settings::REFRESH_MIDI) => self.midi_refresh(true),
             SAct::Ppi => return self.ppi_press(),
+            SAct::UiScale => return self.ui_scale_press(),
+            SAct::Button(views::settings::UI_SCALE_AUTO) => return self.ui_scale_clear(),
             SAct::Tab(i) => {
                 st.tab = i;
                 st.scroll = 0.0;
@@ -6352,6 +6361,7 @@ impl App {
                 Drag::SongPosHold { .. } => {}
                 Drag::PrefSlider { label, x: x0, w } => self.pref_slider_drag(label, x0, w),
                 Drag::Ppi { x0, n0 } => self.ppi_set(crate::ppi::dragged(n0, x - x0, self.px_scale)),
+                Drag::UiScale { x0, n0 } => self.ui_scale_set(crate::ui_scale::dragged(n0, x - x0, self.px_scale)),
                 Drag::ThemeKnob { i, y0, p0 } => self.theme_knob_drag(i, y0, p0, y),
                 Drag::PickSv(r) => self.picker_sv(r, x, y),
                 Drag::PickHue(r) => self.picker_hue(r, y),
@@ -8346,6 +8356,13 @@ impl App {
         if let Some(Action::Settings(views::settings::SAct::Ppi)) = area {
             if dy + dx != 0.0 {
                 self.ppi_wheel(if dy + dx > 0.0 { 1 } else { -1 });
+            }
+            return None;
+        }
+        // General ▸ Display's UI scale bar: 5 DPI a notch, up for more (v0.13.32).
+        if let Some(Action::Settings(views::settings::SAct::UiScale)) = area {
+            if dy + dx != 0.0 {
+                self.ui_scale_wheel(if dy + dx > 0.0 { 1 } else { -1 });
             }
             return None;
         }

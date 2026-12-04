@@ -148,6 +148,7 @@ mod tool_cursor;
 mod tooltip;
 mod transport;
 mod typein;
+mod ui_scale;
 mod user_folders;
 mod views;
 mod wallpaper;
