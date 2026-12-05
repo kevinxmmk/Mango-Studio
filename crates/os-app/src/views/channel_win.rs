@@ -12,7 +12,7 @@ use os_model::ChannelKind;
 use os_ui::{Font, Rect};
 
 use super::{ball_knob, led, rack, FrameInfo};
-use crate::knobs::{KnobId, LfoKnob};
+use crate::knobs::{KnobId, LfoKnob, SamplerKnob};
 use crate::app::{Action, State, Ui, Win};
 use crate::icons::{self, Icon};
 
@@ -103,6 +103,16 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     if ch.kind == ChannelKind::Automation {
         return paint_clip(ui, s, body, kind);
     }
+    // A sampler channel's window has a tab strip (v0.13.37): the channel's own settings, or its sampler settings.
+    // Other channels keep the single view they had.
+    let tab_h = if ch.kind.is_sampler() { TAB_H } else { 0.0 };
+    let content = Rect::span(body.x, body.right(), body.y + tab_h, body.bottom());
+    if tab_h > 0.0 {
+        tab_strip(ui, s, Rect::span(body.x, body.right(), body.y, body.y + tab_h));
+        if s.plugin_sampler_tab {
+            return paint_sampler(ui, s, content);
+        }
+    }
     let lines = [
         ("Generator", kind),
         ("Sample", sample),
@@ -113,17 +123,55 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     ];
     let f = Font::new(15);
     for (i, (k, v)) in lines.iter().enumerate() {
-        let ly = body.y + 10.0 + 22.0 * i as f32;
-        ui.c.text(f, body.x + 12.0, ly, t.text_dim, k);
-        ui.c.text_clip(f, body.x + 100.0, ly, body.w - 180.0, t.text, v);
+        let ly = content.y + 10.0 + 22.0 * i as f32;
+        ui.c.text(f, content.x + 12.0, ly, t.text_dim, k);
+        ui.c.text_clip(f, content.x + 100.0, ly, content.w - 180.0, t.text, v);
     }
     let (vol, pan) = (KnobId::ChanVol(s.plugin_channel), KnobId::ChanPan(s.plugin_channel));
-    ui.hit(Rect::new(body.right() - 68.0, body.y + 20.0, 28.0, 28.0), Action::Knob(vol), s.knob_text(vol));
-    ball_knob(ui, body.right() - 54.0, body.y + 34.0, 12.0, s.knob(vol));
-    ui.hit(Rect::new(body.right() - 68.0, body.y + 70.0, 28.0, 28.0), Action::Knob(pan), s.knob_text(pan));
-    ball_knob(ui, body.right() - 54.0, body.y + 84.0, 12.0, s.knob(pan));
-    ui.c.text_center(Font::new(13), Rect::new(body.right() - 84.0, body.y + 48.0, 60.0, 14.0), t.text_dim, "VOL");
-    ui.c.text_center(Font::new(13), Rect::new(body.right() - 84.0, body.y + 98.0, 60.0, 14.0), t.text_dim, "PAN");
+    ui.hit(Rect::new(content.right() - 68.0, content.y + 20.0, 28.0, 28.0), Action::Knob(vol), s.knob_text(vol));
+    ball_knob(ui, content.right() - 54.0, content.y + 34.0, 12.0, s.knob(vol));
+    ui.hit(Rect::new(content.right() - 68.0, content.y + 70.0, 28.0, 28.0), Action::Knob(pan), s.knob_text(pan));
+    ball_knob(ui, content.right() - 54.0, content.y + 84.0, 12.0, s.knob(pan));
+    ui.c.text_center(Font::new(13), Rect::new(content.right() - 84.0, content.y + 48.0, 60.0, 14.0), t.text_dim, "VOL");
+    ui.c.text_center(Font::new(13), Rect::new(content.right() - 84.0, content.y + 98.0, 60.0, 14.0), t.text_dim, "PAN");
+}
+
+/// Height of the channel window's tab strip (v0.13.37).
+const TAB_H: f32 = 24.0;
+
+/// The tab strip of a sampler channel's window: "Channel" | "Sampler" (v0.13.37).
+fn tab_strip(ui: &mut Ui, s: &State, r: Rect) {
+    let t = ui.t;
+    for (i, (label, on)) in [("Channel", !s.plugin_sampler_tab), ("Sampler", s.plugin_sampler_tab)].into_iter().enumerate() {
+        let tab = Rect::new(r.x + 4.0 + 94.0 * i as f32, r.y + 2.0, 90.0, r.h - 4.0);
+        let hov = ui.hit(tab, Action::SamplerTab(i == 1), label);
+        ui.c.fill_rect(tab, if on || hov { t.button_hi } else { t.button });
+        ui.c.text_center(Font::new(13), tab, if on || hov { t.tx(0xffffff) } else { t.text_dim }, label);
+    }
+}
+
+/// A sampler channel's Sampler tab (v0.13.37): the FLM DW Sampler settings — the volume envelope (ADSR + its
+/// on/off switch), fine tune, slide time, pitch-bend range, and the Reverse/Loop/Legato/Mono switches. Only for
+/// channels Lemon Sampler plays (`ChannelKind::Sampler` and `AudioClip`).
+fn paint_sampler(ui: &mut Ui, s: &State, body: Rect) {
+    let t = ui.t;
+    let row = s.plugin_channel;
+    // Row 1: the volume envelope.
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::Attack), body.x + 45.0, body.y + 30.0, "ATTACK");
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::Decay), body.x + 125.0, body.y + 30.0, "DECAY");
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::Sustain), body.x + 205.0, body.y + 30.0, "SUSTAIN");
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::Release), body.x + 285.0, body.y + 30.0, "RELEASE");
+    switch(ui, s, KnobId::ChanSampler(row, SamplerKnob::EnvOn), body.x + 330.0, body.y + 30.0, "Envelope");
+    ui.c.fill_rect(Rect::new(body.x + 8.0, body.y + 64.0, body.w - 16.0, 1.0), t.rack_inset_border);
+    // Row 2: fine tune, slide time, pitch-bend range.
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::Fine), body.x + 45.0, body.y + 92.0, "FINE");
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::Slide), body.x + 125.0, body.y + 92.0, "SLIDE");
+    knob(ui, s, KnobId::ChanSampler(row, SamplerKnob::PbRange), body.x + 205.0, body.y + 92.0, "PB RANGE");
+    // Row 3: the switches.
+    switch(ui, s, KnobId::ChanSampler(row, SamplerKnob::Reverse), body.x + 12.0, body.y + 130.0, "Reverse");
+    switch(ui, s, KnobId::ChanSampler(row, SamplerKnob::Loop), body.x + 112.0, body.y + 130.0, "Loop");
+    switch(ui, s, KnobId::ChanSampler(row, SamplerKnob::Legato), body.x + 212.0, body.y + 130.0, "Legato");
+    switch(ui, s, KnobId::ChanSampler(row, SamplerKnob::Mono), body.x + 312.0, body.y + 130.0, "Mono");
 }
 
 /// A knob with its hit area, hint and caption below it.

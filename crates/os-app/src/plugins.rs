@@ -944,6 +944,20 @@ impl Plugins {
         self.set_sampler(row, None, &params)
     }
 
+    /// Row `row`'s Lemon Sampler takes the volume envelope `env` holds (v0.13.37): the live instance's `envvol_*`
+    /// parameters, keeping its other settings. False when the row hosts nothing or the plugin refused the state.
+    pub fn set_sampler_envelope(&mut self, row: usize, env: &os_model::Envelope) -> bool {
+        let set = envelope_params(env, os_model::Envelope::VOLUME, "envvol");
+        let set: Vec<(&str, serde_json::Value)> = set.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        self.set_sampler(row, None, &set)
+    }
+
+    /// Row `row`'s Lemon Sampler takes the fine tune `fine` holds (cents, -100..100) (v0.13.37). False when the row
+    /// hosts nothing or the plugin refused the state.
+    pub fn set_sampler_fine(&mut self, row: usize, fine: i32) -> bool {
+        self.set_sampler(row, None, &[("fine", serde_json::json!({ "i32": fine.clamp(-100, 100) }))])
+    }
+
     /// Loads sample `path` into row `row`'s Lemon Sampler: its current state with a new `sample-path`, so every other
     /// setting stays. False when the row hosts nothing or the plugin refused the state.
     pub fn load_sample(&mut self, row: usize, path: &str) -> bool {
@@ -1921,6 +1935,40 @@ const NATIVE_CHECKS: &str = "native-checks.txt";
 /// The sampler parameter a note's sample start modulates per note (Lemon Sampler's START OFFSET).
 const SAMPLE_START: &str = "Sample start offset";
 
+/// Lemon Sampler's parameters for one envelope record: the mapping `sampler_state` writes into a new instance's
+/// state, so a live push (`set_sampler_envelope`) and a fresh creation agree. `k` is the record's index (the pitch
+/// record's amounts are cents), `pre` its parameter prefix (`envvol` for the volume record).
+fn envelope_params(e: &os_model::Envelope, k: usize, pre: &str) -> Vec<(String, serde_json::Value)> {
+    use serde_json::json;
+    let f = |v: f32| json!({ "f32": v });
+    let time = |field: i32| f(field.max(0) as f32 / 65536.0);
+    let scale = amount_scale(k);
+    let mut out = vec![(format!("{pre}_on"), json!({ "bool": e.enabled }))];
+    for (id, v) in [
+        ("delay", time(e.delay)),
+        ("att", time(e.attack)),
+        ("hold", time(e.hold)),
+        ("dec", time(e.decay)),
+        ("sus", f(e.sustain.clamp(0, 128) as f32 / 128.0)),
+        ("rel", time(e.release)),
+        ("att_t", f(e.attack_tension.clamp(-128, 128) as f32 / 128.0)),
+        ("dec_t", f(e.decay_tension.clamp(-128, 128) as f32 / 128.0)),
+        ("rel_t", f(e.release_tension.clamp(-128, 128) as f32 / 128.0)),
+        ("amt", f(e.amount.clamp(-scale, scale) as f32 / scale as f32)),
+        ("lfo_delay", time(e.lfo_delay)),
+        ("lfo_att", time(e.lfo_attack)),
+        ("lfo_speed", time(e.lfo_speed)),
+        ("lfo_amt", f(e.lfo_amount.clamp(-scale, scale) as f32 / scale as f32)),
+    ] {
+        out.push((format!("{pre}_{id}"), v));
+    }
+    out.push((format!("{pre}_lfo_shape"), json!({ "i32": e.lfo_shape.clamp(0, 2) })));
+    for (bit, id) in ENV_FLAGS {
+        out.push((format!("{pre}_{id}"), json!({ "bool": e.flags & bit != 0 })));
+    }
+    out
+}
+
 /// Lemon Sampler's starting state for a sampler channel of the project: its sample, its five envelope records, its
 /// stretch settings, the sample's start, length, loop points, loop options and precomputed effects, the channel
 /// filter, declick mode and sampler flags, and the root note page (nih-plug JSON state with the u64 length prefix of
@@ -1929,31 +1977,8 @@ pub fn sampler_state(ch: &os_model::Channel) -> Vec<u8> {
     let mut params = Vec::new();
     // Model records: panning, volume, cutoff (Mod X), resonance (Mod Y), pitch.
     for (k, (e, pre)) in ch.envelopes.iter().zip(ENV_PREFIXES).enumerate() {
-        let f = |v: f32| format!("{{\"f32\":{v}}}");
-        let time = |field: i32| f(field.max(0) as f32 / 65536.0);
-        let scale = amount_scale(k);
-        params.push(format!("\"{pre}_on\":{{\"bool\":{}}}", e.enabled));
-        for (id, v) in [
-            ("delay", time(e.delay)),
-            ("att", time(e.attack)),
-            ("hold", time(e.hold)),
-            ("dec", time(e.decay)),
-            ("sus", f(e.sustain.clamp(0, 128) as f32 / 128.0)),
-            ("rel", time(e.release)),
-            ("att_t", f(e.attack_tension.clamp(-128, 128) as f32 / 128.0)),
-            ("dec_t", f(e.decay_tension.clamp(-128, 128) as f32 / 128.0)),
-            ("rel_t", f(e.release_tension.clamp(-128, 128) as f32 / 128.0)),
-            ("amt", f(e.amount.clamp(-scale, scale) as f32 / scale as f32)),
-            ("lfo_delay", time(e.lfo_delay)),
-            ("lfo_att", time(e.lfo_attack)),
-            ("lfo_speed", time(e.lfo_speed)),
-            ("lfo_amt", f(e.lfo_amount.clamp(-scale, scale) as f32 / scale as f32)),
-        ] {
-            params.push(format!("\"{pre}_{id}\":{v}"));
-        }
-        params.push(format!("\"{pre}_lfo_shape\":{{\"i32\":{}}}", e.lfo_shape.clamp(0, 2)));
-        for (bit, id) in ENV_FLAGS {
-            params.push(format!("\"{pre}_{id}\":{{\"bool\":{}}}", e.flags & bit != 0));
+        for (id, v) in envelope_params(e, k, pre) {
+            params.push(format!("\"{id}\":{}", serde_json::to_string(&v).unwrap()));
         }
     }
     // Stretch settings (spec: audio/time-stretch.md "Fields"; Lemon Sampler stretches for the channel).

@@ -53,6 +53,10 @@ pub enum KnobId {
     /// A control of the LFO of the automation clip on channel row `.0` (model `Automation::lfo`; spec:
     /// audio/automation.md "The LFO"). Its switch and mode are two-position controls that a click flips.
     AutoLfo(usize, LfoKnob),
+    /// A control of the Sampler tab of channel row `.0`'s window (v0.13.37): the FLM DW Sampler settings —
+    /// ADSR, fine tune, slide time, pitch-bend range and the Reverse/Loop/Legato/Mono switches (model
+    /// `Channel::envelopes[VOLUME]` + `ChannelMisc`). Its switches are two-position controls a click flips.
+    ChanSampler(usize, SamplerKnob),
     /// Parameter `.1` (its automation index) of hosted instance `.0`, as the docked effect window's parameter bars
     /// turn it (Android, issue #117). Normalised 0..1 as the instance reports it (`crate::params`).
     Param(usize, usize),
@@ -127,6 +131,138 @@ impl LfoKnob {
     }
 }
 
+/// The controls of a sampler channel's Sampler tab (v0.13.37), each over its stored range: the volume envelope's
+/// on/off switch and its Attack/Decay/Sustain/Release times (time knobs, 0..65536 like the sampler's; sustain
+/// 0..128), fine tune -100..100 cents, slide time 0..1, pitch-bend range 1..12 semitones on the panel (the model
+/// keeps 1..48), and the Reverse/Loop/Legato/Mono switches.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SamplerKnob {
+    EnvOn,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+    Fine,
+    Slide,
+    PbRange,
+    Reverse,
+    Loop,
+    Legato,
+    Mono,
+}
+
+impl SamplerKnob {
+    pub const ALL: [SamplerKnob; 12] = [
+        SamplerKnob::EnvOn,
+        SamplerKnob::Attack,
+        SamplerKnob::Decay,
+        SamplerKnob::Sustain,
+        SamplerKnob::Release,
+        SamplerKnob::Fine,
+        SamplerKnob::Slide,
+        SamplerKnob::PbRange,
+        SamplerKnob::Reverse,
+        SamplerKnob::Loop,
+        SamplerKnob::Legato,
+        SamplerKnob::Mono,
+    ];
+
+    /// A switch a click flips (not turned by dragging).
+    pub fn switch(self) -> bool {
+        matches!(self, SamplerKnob::EnvOn | SamplerKnob::Reverse | SamplerKnob::Loop | SamplerKnob::Legato | SamplerKnob::Mono)
+    }
+
+    /// Whether the channel's sample loops: the stored flags, or FL's new-channel flags when none are stored
+    /// (Load regions, Use loop points) — except an audio clip without flags, which never loops (the same rule as
+    /// `crate::plugins::sample_params`).
+    fn loop_on(ch: &os_model::Channel) -> bool {
+        match ch.sound.sampler_flags {
+            Some(flags) => flags & os_model::ChannelSound::USE_LOOP != 0,
+            None if ch.kind == os_model::ChannelKind::AudioClip => false,
+            None => true,
+        }
+    }
+
+    /// The control's 0..1 position for `ch`.
+    pub fn pos(self, ch: &os_model::Channel) -> f32 {
+        use os_model::Envelope;
+        let env = &ch.envelopes[Envelope::VOLUME];
+        let time = |field: i32| (field.max(0) as f32 / 65536.0).clamp(0.0, 1.0);
+        match self {
+            SamplerKnob::EnvOn => f32::from(env.enabled),
+            SamplerKnob::Attack => time(env.attack),
+            SamplerKnob::Decay => time(env.decay),
+            SamplerKnob::Sustain => (env.sustain.clamp(0, 128) as f32 / 128.0).clamp(0.0, 1.0),
+            SamplerKnob::Release => time(env.release),
+            SamplerKnob::Fine => ((ch.misc.fine.clamp(-100, 100) + 100) as f32 / 200.0).clamp(0.0, 1.0),
+            SamplerKnob::Slide => ch.misc.slide.clamp(0.0, 1.0),
+            // The panel caps the range at 12 semitones, FLM-style; the model keeps 1..48.
+            SamplerKnob::PbRange => ((ch.misc.pitch_range.clamp(1, 48) - 1) as f32 / 11.0).clamp(0.0, 1.0),
+            SamplerKnob::Reverse => f32::from(ch.sound.fx.flags & os_model::SampleFx::REVERSE != 0),
+            SamplerKnob::Loop => f32::from(Self::loop_on(ch)),
+            SamplerKnob::Legato => f32::from(ch.misc.porta),
+            SamplerKnob::Mono => f32::from(ch.misc.mono),
+        }
+    }
+
+    /// Stores position `v` (0..1) into `ch`. (Auto-enable lives at the App gesture level, not here: an undo
+    /// restores the knob's value without re-enabling the envelope — see `App::push_sampler_knob`.)
+    pub fn store(self, ch: &mut os_model::Channel, v: f32) {
+        use os_model::Envelope;
+        let env = &mut ch.envelopes[Envelope::VOLUME];
+        let time = |v: f32| (v * 65536.0).round() as i32;
+        match self {
+            SamplerKnob::EnvOn => env.enabled = v >= 0.5,
+            SamplerKnob::Attack => env.attack = time(v),
+            SamplerKnob::Decay => env.decay = time(v),
+            SamplerKnob::Sustain => env.sustain = (v * 128.0).round() as i32,
+            SamplerKnob::Release => env.release = time(v),
+            SamplerKnob::Fine => ch.misc.fine = ((v * 200.0).round() as i32 - 100).clamp(-100, 100),
+            SamplerKnob::Slide => ch.misc.slide = v.clamp(0.0, 1.0),
+            SamplerKnob::PbRange => ch.misc.pitch_range = ((v * 11.0).round() as u8 + 1).clamp(1, 12),
+            SamplerKnob::Reverse => {
+                if v >= 0.5 {
+                    ch.sound.fx.flags |= os_model::SampleFx::REVERSE;
+                } else {
+                    ch.sound.fx.flags &= !os_model::SampleFx::REVERSE;
+                }
+            }
+            SamplerKnob::Loop => {
+                let flags = ch.sound.sampler_flags.unwrap_or(os_model::ChannelSound::DEFAULT_FLAGS);
+                ch.sound.sampler_flags = Some(if v >= 0.5 { flags | os_model::ChannelSound::USE_LOOP } else { flags & !os_model::ChannelSound::USE_LOOP });
+            }
+            SamplerKnob::Legato => ch.misc.porta = v >= 0.5,
+            SamplerKnob::Mono => ch.misc.mono = v >= 0.5,
+        }
+    }
+
+    /// The hint text for the control: `ch` is `None` where the channel is gone (the defaults then).
+    pub fn text(self, ch: Option<&os_model::Channel>, ppq: u16) -> String {
+        use os_engine::envelope::{fall_seconds, knob_seconds};
+        use os_model::Envelope;
+        let env = ch.map(|c| c.envelopes[Envelope::VOLUME]).unwrap_or_default();
+        let misc = ch.map(|c| c.misc).unwrap_or_default();
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        match self {
+            SamplerKnob::EnvOn => format!("Envelope: {}", on_off(env.enabled)),
+            SamplerKnob::Attack => format!("Attack: {:.2} s", knob_seconds(env.attack)),
+            SamplerKnob::Decay => format!("Decay: {:.2} s", fall_seconds(env.decay)),
+            SamplerKnob::Sustain => format!("Sustain: {:.0}%", env.sustain.clamp(0, 128) as f32 / 128.0 * 100.0),
+            SamplerKnob::Release => format!("Release: {:.2} s", fall_seconds(env.release)),
+            SamplerKnob::Fine => match misc.fine {
+                f if f > 0 => format!("Fine tune: +{f} cents"),
+                f => format!("Fine tune: {f} cents"),
+            },
+            SamplerKnob::Slide => format!("Slide time: {} ticks", os_engine::laws::glide_ticks(misc.slide, ppq)),
+            SamplerKnob::PbRange => format!("PB range: ±{} st", misc.pitch_range.clamp(1, 48)),
+            SamplerKnob::Reverse => format!("Reverse: {}", on_off(ch.is_some_and(|c| c.sound.fx.flags & os_model::SampleFx::REVERSE != 0))),
+            SamplerKnob::Loop => format!("Loop: {}", on_off(ch.map_or(true, Self::loop_on))),
+            SamplerKnob::Legato => format!("Legato: {}", on_off(misc.porta)),
+            SamplerKnob::Mono => format!("Mono: {}", on_off(misc.mono)),
+        }
+    }
+}
+
 /// The equaliser's band names as its hints give them (spec: ui/mixer.md §8).
 const EQ_BANDS: [&str; 3] = ["EQ band 1 (low shelf)", "EQ band 2 (peaking)", "EQ band 3 (high shelf)"];
 
@@ -196,6 +332,25 @@ impl KnobId {
             KnobId::Arp(k) => crate::arpeggiate::Settings::default().get(k),
             KnobId::PianoDlg(k) => k.default_pos(),
             KnobId::AutoLfo(_, k) => k.pos(&os_model::clip_lfo::ClipLfo::default()),
+            KnobId::ChanSampler(_, k) => {
+                use os_model::Envelope;
+                let d = Envelope::default();
+                let m = os_model::ChannelMisc::default();
+                match k {
+                    SamplerKnob::EnvOn => 0.0,
+                    SamplerKnob::Attack => d.attack.max(0) as f32 / 65536.0,
+                    SamplerKnob::Decay => d.decay.max(0) as f32 / 65536.0,
+                    SamplerKnob::Sustain => d.sustain.clamp(0, 128) as f32 / 128.0,
+                    SamplerKnob::Release => d.release.max(0) as f32 / 65536.0,
+                    SamplerKnob::Fine => 0.5,
+                    SamplerKnob::Slide => m.slide,
+                    SamplerKnob::PbRange => (m.pitch_range.clamp(1, 48) - 1) as f32 / 11.0,
+                    SamplerKnob::Reverse => 0.0,
+                    SamplerKnob::Loop => 1.0,
+                    SamplerKnob::Legato => 0.0,
+                    SamplerKnob::Mono => 0.0,
+                }
+            }
             KnobId::Eq(_, b, f) => eq_pos(f, os_model::EQ_DEFAULT[usize::from(b.min(2))][usize::from(f.min(2))]),
             _ => 0.5,
         }
@@ -280,6 +435,7 @@ impl State {
             KnobId::Arp(k) => self.arp.set.get(k),
             KnobId::PianoDlg(k) => self.piano_dlg.get(k),
             KnobId::AutoLfo(row, k) => k.pos(self.clip_lfo(row).unwrap_or(&os_model::clip_lfo::ClipLfo::default())),
+            KnobId::ChanSampler(row, k) => self.project.channels.get(row).map_or(id.default_value(), |ch| k.pos(ch)),
             // The instance's own normalised value; where it is gone (unhosted), the middle.
             KnobId::Param(key, i) => crate::params::param_value(self, key, i).map_or(0.5, |v| v as f32),
         }
@@ -302,6 +458,8 @@ impl State {
         match id {
             KnobId::ChanVol(row) if self.is_clip_row(row) => 1.0,
             KnobId::ChanPan(row) if self.is_clip_row(row) => 0.0,
+            // An audio clip without stored flags never loops, so its Loop knob goes back to off.
+            KnobId::ChanSampler(row, SamplerKnob::Loop) if self.project.channels.get(row).is_some_and(|c| c.kind == os_model::ChannelKind::AudioClip) => 0.0,
             // A plugin parameter goes back to the plugin's own default (`params::Entry::default`).
             KnobId::Param(key, i) => self.params.lists.get(&key).and_then(|l| l.params.get(i)).map_or(0.5, |e| e.default as f32),
             _ => id.default_value(),
@@ -409,6 +567,12 @@ impl State {
                     self.piano.dirty = true;
                 }
             }
+            KnobId::ChanSampler(row, k) => {
+                if let Some(ch) = self.project.channels.get_mut(row) {
+                    k.store(ch, v);
+                    self.piano.dirty = true;
+                }
+            }
             // A plugin parameter: the hosted instance takes it at once. The undo step the gesture records carries the
             // value back (`history::knob` restores through `set_knob_value`, which lands here too).
             KnobId::Param(key, i) => {
@@ -477,6 +641,7 @@ impl State {
             KnobId::Arp(k) => self.arp.set.text(k),
             KnobId::PianoDlg(k) => self.piano_dlg.text(k, u32::from(self.project.ppq.max(4))),
             KnobId::AutoLfo(row, k) => k.text(self.clip_lfo(row).unwrap_or(&os_model::clip_lfo::ClipLfo::default())),
+            KnobId::ChanSampler(row, k) => k.text(self.project.channels.get(row), self.project.ppq.max(4)),
             // "<parameter>: <the plugin's own text>" ("Amount: 64%"); a plain percent where the instance is gone.
             KnobId::Param(key, i) => {
                 let name = self.params.lists.get(&key).and_then(|l| l.params.get(i)).map_or_else(|| "Parameter".into(), |e| e.name.clone());
@@ -522,6 +687,10 @@ impl crate::app::App {
             }
             Control::Theme(i) => return self.theme_knob_reset(usize::from(i)),
         }
+        // A reset sampler knob reaches the live instance too, like a drag's (v0.13.37).
+        if let Control::Knob(id) = c {
+            self.push_sampler_knob(id);
+        }
         self.invalidate();
     }
 }
@@ -548,6 +717,42 @@ mod tests {
         assert_eq!(LfoKnob::Amount.text(&d), "LFO amount: 50%");
         assert_eq!(LfoKnob::Speed.text(&ClipLfo { speed: 26259, ..d.clone() }), "LFO speed: 1 cycle per 16.00 beats");
         assert_eq!(LfoKnob::Pulse.text(&ClipLfo { pulse_width: -64, ..d }), "LFO pulse width: -50%");
+    }
+
+    /// Every sampler control stores its position and reads it back exactly (an undo puts the knob's position back),
+    /// and the defaults read as a new channel's settings (v0.13.37).
+    #[test]
+    fn sampler_controls_store_and_read_back() {
+        let d = crate::app::test_project().channels[0].clone();
+        for k in SamplerKnob::ALL {
+            assert_eq!(KnobId::ChanSampler(0, k).default_value(), k.pos(&d), "{k:?}");
+            for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let mut c = d.clone();
+                k.store(&mut c, v);
+                // Switches quantize to off/on; the bend range quantizes to its twelve steps.
+                let want = if k.switch() {
+                    if v >= 0.5 { 1.0 } else { 0.0 }
+                } else if k == SamplerKnob::PbRange {
+                    (v * 11.0).round() / 11.0
+                } else {
+                    v
+                };
+                assert_eq!(k.pos(&c), want, "{k:?} {v}");
+            }
+        }
+        assert_eq!(SamplerKnob::EnvOn.text(Some(&d), 96), "Envelope: off");
+        assert_eq!(SamplerKnob::Sustain.text(Some(&d), 96), "Sustain: 39%");
+        assert_eq!(SamplerKnob::Fine.text(Some(&d), 96), "Fine tune: 0 cents");
+        assert_eq!(SamplerKnob::PbRange.text(Some(&d), 96), "PB range: ±2 st");
+        assert_eq!(SamplerKnob::Loop.text(Some(&d), 96), "Loop: on");
+        // A fresh audio clip (no stored flags) never loops, and its Loop knob goes back to off.
+        let mut clip = d.clone();
+        clip.kind = os_model::ChannelKind::AudioClip;
+        clip.sound.sampler_flags = None;
+        assert_eq!(SamplerKnob::Loop.pos(&clip), 0.0);
+        let mut app = crate::app::App::new(None);
+        app.state.project.channels = vec![clip];
+        assert_eq!(app.state.knob_default(KnobId::ChanSampler(0, SamplerKnob::Loop)), 0.0);
     }
 
     /// A one-finger drag is coarser than the mouse's for the fine rates, so a finger's short travel sweeps a useful

@@ -608,6 +608,7 @@ fn knob_name(id: KnobId) -> &'static str {
         KnobId::Arp(_) => "Piano roll arpeggiate",
         KnobId::PianoDlg(_) => "Piano roll tool",
         KnobId::AutoLfo(..) => "Automation clip LFO",
+        KnobId::ChanSampler(..) => "Sampler setting",
         KnobId::Param(..) => "Plugin parameter",
     }
 }

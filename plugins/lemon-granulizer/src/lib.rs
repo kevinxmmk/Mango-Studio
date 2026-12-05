@@ -271,7 +271,11 @@ pub(crate) mod tests {
         let mut file = b"RIFF".to_vec();
         file.extend((body.len() as u32).to_le_bytes());
         file.extend(body);
-        let p = std::env::temp_dir().join(format!("mango-gran-{}-{name}.wav", std::process::id()));
+        // Unique per call, not just per process (v0.13.37): parallel tests in one process share the pid, and two
+        // tests writing the same name used to clobber each other's file (the v0.13.33 CI flake).
+        static WAV_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WAV_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("mango-gran-{}-{n}-{name}.wav", std::process::id()));
         std::fs::write(&p, file).unwrap();
         p
     }

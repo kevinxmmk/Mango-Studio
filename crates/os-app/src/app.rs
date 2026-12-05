@@ -221,6 +221,8 @@ pub enum Action {
     /// The toolbar's Pitch button (v0.13.27): show / hide the per-clip pitch panel (the slider lives at the bottom
     /// of the playlist; the button replaces the Pitcher button, v0.13.26).
     ToggleClipPitch,
+    /// The channel window's tab strip (v0.13.37): `true` is the Sampler tab, `false` the Channel tab.
+    SamplerTab(bool),
     /// The BPM popup's controls (a tap on the tempo box, v0.13.20).
     TempoPop(crate::tempo_pop::TempoPopAct),
     /// The Flam, Flip and Scale levels dialogs' switches and buttons (spec: as `Win::PianoDlg`).
@@ -1134,6 +1136,9 @@ pub struct State {
     pub rack_roll_view: bool,
     /// Channel shown in the plugin window, and where that window is.
     pub plugin_channel: usize,
+    /// The channel window's Sampler tab (v0.13.37): `true` shows the sampler settings, `false` the channel's
+    /// own settings. Runtime state; never saved. Reset to the Channel tab whenever the window opens.
+    pub plugin_sampler_tab: bool,
     /// The mixer slot the plugin window shows instead of a channel: where plugin editor windows do not open
     /// (Android, issue #117), the slot's docked window takes their place.
     pub plugin_fx: Option<(u16, u8)>,
@@ -1576,6 +1581,7 @@ impl App {
                 rack: Default::default(),
                 rack_roll_view: false,
                 plugin_channel: 0,
+                plugin_sampler_tab: false,
                 plugin_fx: None,
                 fx_param_scroll: 0.0,
                 pitch_job: None,
@@ -6257,6 +6263,7 @@ impl App {
                 Drag::Knob { id, y0, v0, touch } => {
                     let rate = if touch { id.touch_drag_rate() } else { id.drag_rate() };
                     self.state.set_knob(id, v0 - (y - y0) * rate);
+                    self.push_sampler_knob(id);
                     self.record_knob(id);
                     self.multilink_knob(crate::typein::Target::Knob(id));
                     self.hint = Cow::Owned(self.state.knob_text(id));
@@ -6967,6 +6974,7 @@ impl App {
             }
         }
         self.state.set_knob(id, v);
+        self.push_sampler_knob(id);
         self.record_knob(id);
         self.multilink_knob(crate::typein::Target::Knob(id));
         self.hint = Cow::Owned(self.state.knob_text(id));
@@ -7648,6 +7656,45 @@ impl App {
             }
         }
         self.invalidate();
+    }
+
+    /// A sampler-panel knob moved (v0.13.37): the live hosted Lemon Sampler takes the new value, as
+    /// `clip_sync_toggle` pushes stretch — the model alone does not reach an instance created earlier
+    /// (`sync_samplers`). No-op for other knobs and for rows that host nothing. Mono/Legato/Slide need no push
+    /// (the engine reads the model's note rules on every trigger); PB Range needs none either (the engine reads
+    /// `bend_cents` on every MIDI event).
+    pub(crate) fn push_sampler_knob(&mut self, id: crate::knobs::KnobId) {
+        use crate::knobs::SamplerKnob;
+        let crate::knobs::KnobId::ChanSampler(row, k) = id else { return };
+        // Auto-enable: dragging an ADSR knob with the envelope off turns it on, or the knob would be a dummy —
+        // the envelope's switch stays for turning it off again. (An undo of the drag restores the knob's value
+        // but leaves the envelope on: the step only carries the knob. The switch turns it off.)
+        if matches!(k, SamplerKnob::Attack | SamplerKnob::Decay | SamplerKnob::Sustain | SamplerKnob::Release) {
+            if let Some(ch) = self.state.project.channels.get_mut(row) {
+                ch.envelopes[os_model::Envelope::VOLUME].enabled = true;
+            }
+        }
+        let Some(ch) = self.state.project.channels.get(row) else { return };
+        match k {
+            SamplerKnob::EnvOn | SamplerKnob::Attack | SamplerKnob::Decay | SamplerKnob::Sustain | SamplerKnob::Release => {
+                let env = ch.envelopes[os_model::Envelope::VOLUME];
+                self.plugins.set_sampler_envelope(row, &env);
+            }
+            SamplerKnob::Fine => {
+                self.plugins.set_sampler_fine(row, ch.misc.fine);
+            }
+            SamplerKnob::Reverse | SamplerKnob::Loop => {
+                let (sound, clip) = (ch.sound, ch.kind == os_model::ChannelKind::AudioClip);
+                self.plugins.set_sampler_fx(row, &sound, clip);
+            }
+            SamplerKnob::Slide | SamplerKnob::PbRange | SamplerKnob::Legato | SamplerKnob::Mono => {}
+        }
+    }
+
+    /// A channel row's pitch-bend range in cents (v0.13.37): the channel's `pitch_range` (default 2 semitones, as
+    /// FLM's), so a pitch wheel bends by what the Sampler tab says instead of the hardcoded ±200 cents.
+    pub(crate) fn bend_cents(&self, row: usize) -> f64 {
+        self.state.project.channels.get(row).map_or(200.0, |c| f64::from(c.misc.pitch_range.clamp(1, 48)) * 100.0)
     }
 
     /// A tap on the toolbar's SYNC pill (v0.13.25, moved up from the pitch panel in v0.13.27): toggles tempo-follow for the selected audio clip's
@@ -8568,6 +8615,7 @@ impl App {
                 crate::history::knob(&mut self.state, id, true);
             }
             self.state.set_knob(id, v);
+            self.push_sampler_knob(id);
             self.record_knob(id);
             self.multilink_knob(crate::typein::Target::Knob(id));
             self.hint = Cow::Owned(self.state.knob_text(id));
@@ -9644,6 +9692,12 @@ impl App {
                     self.state.message = Some("Pitch: select an audio clip first".into());
                 }
             }
+            // The channel window's tab strip (v0.13.37): switch between the channel's own settings and its
+            // sampler settings.
+            Action::SamplerTab(tab) => {
+                self.state.plugin_sampler_tab = tab;
+                self.invalidate();
+            }
             Action::PianoDlg(a) => self.piano_dlg_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
             Action::Monitor => {
@@ -9961,6 +10015,15 @@ impl App {
                 s.set_knob(id, if s.knob(id) >= 0.5 { 0.0 } else { 1.0 });
                 self.hint = Cow::Owned(s.knob_text(id));
             }
+            // A sampler tab's switch (Envelope, Reverse, Loop, Legato, Mono): a click flips it, one undo step,
+            // and the live instance takes it (v0.13.37).
+            Action::Knob(id @ crate::knobs::KnobId::ChanSampler(_, k)) if k.switch() => {
+                crate::history::knob(s, id, false);
+                s.set_knob(id, if s.knob(id) >= 0.5 { 0.0 } else { 1.0 });
+                let hint = s.knob_text(id);
+                self.push_sampler_knob(id);
+                self.hint = Cow::Owned(hint);
+            }
             // The docked effect window's parameter bar sets from the x in both themes: the bar is the control.
             Action::Knob(id @ crate::knobs::KnobId::Param(..)) => {
                 let bar = self.hits.iter().rev().find(|h| h.action == Action::Knob(id)).map(|h| h.rect);
@@ -10168,7 +10231,18 @@ impl App {
             Action::CloseWin(w) => s.hide(w),
             Action::BrowserRow(_) | Action::BrowserTab(_) | Action::BrowserList | Action::BrowserCollapse | Action::BrowserReread | Action::BrowserMenu | Action::BrowserSearch | Action::BrowserSplitter => {}
             Action::BrowserPlugFilter(_) | Action::BrowserPlugCat(_) | Action::BrowserPlugStar(_) | Action::Picker(_) => {}
-            Action::TypeIn(t) => crate::typein::click(s, t),
+            Action::TypeIn(t) => {
+                // A typed-in sampler value reaches the live instance too (v0.13.37): the target is read before
+                // the click commits it, because the commit clears the edit.
+                let accept = matches!(t, crate::typein::TiAct::Accept);
+                let target = s.playlist.edit.as_ref().map(|e| e.target);
+                crate::typein::click(s, t);
+                if accept {
+                    if let Some(crate::playlist::EditTarget::TypeIn(crate::typein::Target::Knob(id), _)) = target {
+                        self.push_sampler_knob(id);
+                    }
+                }
+            }
             Action::PlaylistArea | Action::MixerArea | Action::RackArea | Action::Swallow => {}
             Action::PlTool(_)
             | Action::PlSnap
@@ -10229,6 +10303,9 @@ impl App {
     pub(crate) fn open_channel_window(&mut self, i: usize) {
         let s = &mut self.state;
         s.plugin_fx = None;
+        // A fresh window opens on the Channel tab (v0.13.37) — before either branch, so the reset holds on every
+        // platform (on desktop a sampler channel's window opens hosted, below).
+        s.plugin_sampler_tab = false;
         // Android has no plugin editor windows: every channel's window is the docked one (issue #117).
         if cfg!(plugin_windows) && s.project.channels.get(i).is_some_and(|c| c.kind.is_sampler()) {
             // Not hosted yet (just added): Lemon Sampler starts on the next tick and its window opens then.
@@ -21219,6 +21296,186 @@ mod tests {
         touch_tap(&mut app, &mut c, pill.cx(), pill.cy());
         assert!(!pl::clip_sync_on(&app.state, row), "sync off");
         assert_eq!(mode(&app), 0, "SYNC off: back to Resample");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The channel window for an audio clip's row, open on the Sampler tab (v0.13.37): the docked window is raised
+    /// directly (on Linux `open_channel_window` would queue a hosted editor instead), then the Sampler tab is
+    /// tapped. The row's sampler is hosted first, so the tests can read its live parameters.
+    fn sampler_tab_hold_app(c: &mut Canvas, tag: &str) -> (App, usize, std::path::PathBuf) {
+        let (mut app, _pill, row, wav) = sync_pill_hold_app(c, tag);
+        app.plugins = crate::plugins::Plugins::default();
+        app.plugins.available = crate::plugins::builtin();
+        app.sync_samplers(None);
+        assert!(app.state.hosted_rows.contains(&row), "the clip's sampler is hosted");
+        app.state.plugin_channel = row;
+        app.state.raise(Win::Plugin);
+        frame(&mut app, c, None);
+        let tab = hit_rect(&app, &Action::SamplerTab(true));
+        touch_tap(&mut app, c, tab.cx(), tab.cy());
+        assert!(app.state.plugin_sampler_tab, "the tap switched to the Sampler tab");
+        (app, row, wav)
+    }
+
+    /// A hosted sampler row's live parameter, from the plugin's saved state, parsed.
+    fn live_param(app: &App, row: usize, name: &str) -> serde_json::Value {
+        let st = app.plugins.hosted[&row].plugin.lock().unwrap().save_state().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&st[8..]).unwrap();
+        v["params"][name].clone()
+    }
+
+    /// The Sampler tab shows the sampler knobs and switches and hides the channel's own knobs; the Channel tab
+    /// shows the channel's knobs again (v0.13.37).
+    #[test]
+    fn sampler_tab_shows_sampler_knobs_and_hides_channel_knobs() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "tabs");
+        assert!(app.hits.iter().any(|h| h.action == Action::Knob(KnobId::ChanSampler(row, SamplerKnob::Attack))), "Attack is on the Sampler tab");
+        assert!(app.hits.iter().any(|h| h.action == Action::Knob(KnobId::ChanSampler(row, SamplerKnob::Reverse))), "Reverse is on the Sampler tab");
+        assert!(!app.hits.iter().any(|h| h.action == Action::Knob(KnobId::ChanVol(row))), "the channel's volume knob is not on the Sampler tab");
+        let tab = hit_rect(&app, &Action::SamplerTab(false));
+        touch_tap(&mut app, &mut c, tab.cx(), tab.cy());
+        assert!(!app.state.plugin_sampler_tab, "back on the Channel tab");
+        assert!(app.hits.iter().any(|h| h.action == Action::Knob(KnobId::ChanVol(row))), "the channel's volume knob is back");
+        assert!(!app.hits.iter().any(|h| h.action == Action::Knob(KnobId::ChanSampler(row, SamplerKnob::Attack))), "Attack is gone with the tab");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Dragging Attack turns the volume envelope on and pushes the attack to the LIVE Lemon Sampler (v0.13.37):
+    /// without the push the model would change and the hosted instance would keep its old envelope, the v0.13.35
+    /// SYNC failure in miniature.
+    #[test]
+    fn sampler_adsr_drag_auto_enables_envelope_and_pushes_live() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "adsr");
+        let env = &app.state.project.channels[row].envelopes[os_model::Envelope::VOLUME];
+        assert!(!env.enabled, "the envelope starts off");
+        assert_eq!(live_param(&app, row, "envvol_on")["bool"].as_bool().unwrap(), false);
+        let id = KnobId::ChanSampler(row, SamplerKnob::Attack);
+        let r = hit_rect(&app, &Action::Knob(id));
+        touch_drag(&mut app, &mut c, r.cx(), r.cy(), r.cx(), r.cy() - 100.0);
+        let env = &app.state.project.channels[row].envelopes[os_model::Envelope::VOLUME];
+        assert!(env.enabled, "dragging Attack turns the envelope on");
+        assert!(env.attack > 20000, "the drag raised the attack: {}", env.attack);
+        assert_eq!(live_param(&app, row, "envvol_on")["bool"].as_bool().unwrap(), true, "the live instance takes the switch");
+        let live_att = live_param(&app, row, "envvol_att")["f32"].as_f64().unwrap();
+        let want = env.attack.max(0) as f64 / 65536.0;
+        assert!((live_att - want).abs() < 1e-6, "the live attack follows the model: {live_att} vs {want}");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Fine Tune reaches the live instance (v0.13.37).
+    #[test]
+    fn sampler_fine_push_reaches_live_instance() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "fine");
+        let id = KnobId::ChanSampler(row, SamplerKnob::Fine);
+        app.state.set_knob(id, 0.75);
+        app.push_sampler_knob(id);
+        assert_eq!(app.state.project.channels[row].misc.fine, 50, "the model takes +50 cents");
+        assert_eq!(live_param(&app, row, "fine")["i32"].as_i64().unwrap(), 50, "the live instance takes it");
+        app.state.set_knob(id, 0.25);
+        app.push_sampler_knob(id);
+        assert_eq!(live_param(&app, row, "fine")["i32"].as_i64().unwrap(), -50);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Reverse and Loop reach the live instance through the existing `set_sampler_fx` (v0.13.37).
+    #[test]
+    fn sampler_reverse_loop_push_via_set_sampler_fx() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "fx");
+        let rev = KnobId::ChanSampler(row, SamplerKnob::Reverse);
+        let lp = KnobId::ChanSampler(row, SamplerKnob::Loop);
+        assert_eq!(live_param(&app, row, "fx_reverse")["bool"].as_bool().unwrap(), false, "the clip starts un-reversed");
+        app.state.set_knob(rev, 1.0);
+        app.push_sampler_knob(rev);
+        assert_eq!(live_param(&app, row, "fx_reverse")["bool"].as_bool().unwrap(), true, "Reverse on");
+        app.state.set_knob(lp, 1.0);
+        app.push_sampler_knob(lp);
+        assert_eq!(live_param(&app, row, "loop_use")["bool"].as_bool().unwrap(), true, "Loop on");
+        app.state.set_knob(lp, 0.0);
+        app.push_sampler_knob(lp);
+        assert_eq!(live_param(&app, row, "loop_use")["bool"].as_bool().unwrap(), false, "Loop off again");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Mono, Legato and Slide Time write the model and need no live push: the engine reads its note rules from the
+    /// model on every trigger (v0.13.37).
+    #[test]
+    fn sampler_mono_legato_slide_write_the_model() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "rules");
+        let mono = KnobId::ChanSampler(row, SamplerKnob::Mono);
+        let legato = KnobId::ChanSampler(row, SamplerKnob::Legato);
+        let slide = KnobId::ChanSampler(row, SamplerKnob::Slide);
+        app.state.set_knob(mono, 1.0);
+        app.push_sampler_knob(mono);
+        app.state.set_knob(legato, 1.0);
+        app.push_sampler_knob(legato);
+        app.state.set_knob(slide, 0.75);
+        app.push_sampler_knob(slide);
+        let misc = app.state.project.channels[row].misc;
+        assert!(misc.mono, "Mono writes the model");
+        assert!(misc.porta, "Legato writes the model");
+        assert!((misc.slide - 0.75).abs() < 1e-6, "Slide writes the model");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The pitch-bend range follows the channel's `pitch_range`, instead of the hardcoded ±200 cents (v0.13.37).
+    #[test]
+    fn pitch_bend_range_uses_channel_pitch_range() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "bend");
+        assert_eq!(app.bend_cents(row), 200.0, "a fresh channel bends ±2 semitones, as FLM's");
+        let id = KnobId::ChanSampler(row, SamplerKnob::PbRange);
+        app.state.set_knob(id, 1.0);
+        assert_eq!(app.state.project.channels[row].misc.pitch_range, 12, "the knob caps at 12");
+        assert_eq!(app.bend_cents(row), 1200.0, "±12 semitones");
+        app.state.set_knob(id, 0.0);
+        assert_eq!(app.bend_cents(row), 100.0, "±1 semitone");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// One ADSR drag is one undo step, named "Sampler setting": Ctrl+Z puts the attack back. The envelope stays
+    /// on after the undo — the step only carries the knob, the same known limit as SYNC's undo (v0.13.35).
+    #[test]
+    fn sampler_adsr_drag_is_one_undo_step() {
+        use crate::knobs::{KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "undodrag");
+        let id = KnobId::ChanSampler(row, SamplerKnob::Attack);
+        let before = app.state.history.len();
+        let r = hit_rect(&app, &Action::Knob(id));
+        touch_drag(&mut app, &mut c, r.cx(), r.cy(), r.cx(), r.cy() - 60.0);
+        assert_eq!(app.state.history.len(), before + 1, "one drag, one step");
+        assert_eq!(app.state.history.newest_done(), Some("Sampler setting"));
+        app.key(&winit::keyboard::Key::Character("z".into()), true, false);
+        let env = &app.state.project.channels[row].envelopes[os_model::Envelope::VOLUME];
+        assert_eq!(env.attack, 20000, "undo puts the attack back");
+        assert!(env.enabled, "the envelope stays on after the undo: the step only carries the knob");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// Resetting a sampler knob puts it back to its default and pushes that to the live instance (v0.13.37).
+    #[test]
+    fn sampler_knob_reset_pushes_live() {
+        use crate::knobs::{Control, KnobId, SamplerKnob};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, row, wav) = sampler_tab_hold_app(&mut c, "reset");
+        let id = KnobId::ChanSampler(row, SamplerKnob::Fine);
+        app.state.set_knob(id, 0.75);
+        app.push_sampler_knob(id);
+        assert_eq!(live_param(&app, row, "fine")["i32"].as_i64().unwrap(), 50);
+        app.reset_control(Control::Knob(id));
+        assert_eq!(app.state.project.channels[row].misc.fine, 0, "the model is back at 0");
+        assert_eq!(live_param(&app, row, "fine")["i32"].as_i64().unwrap(), 0, "the live instance is back at 0");
         let _ = std::fs::remove_file(&wav);
     }
 

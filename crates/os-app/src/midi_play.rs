@@ -154,7 +154,7 @@ impl App {
         // The bent row returns to the centre when another is selected (spec §4).
         if let Some(row) = self.midi_play.bend_row.filter(|&r| r != self.state.selected_channel) {
             self.midi_play.bend_row = None;
-            self.transport.midi(row, [0xe0, 0, 64], 200.0);
+            self.transport.midi(row, [0xe0, 0, 64], self.bend_cents(row));
         }
         self.midi_out_tick();
     }
@@ -227,7 +227,7 @@ impl App {
                     if row < self.state.project.channels.len() {
                         self.sync_live();
                         if let Some(b) = ev.msg.bytes() {
-                            self.transport.midi(row, b, 200.0);
+                            self.transport.midi(row, b, self.bend_cents(row));
                         }
                         self.midi_play.bend_row = Some(row);
                     }
@@ -252,7 +252,7 @@ impl App {
         let row = self.state.selected_channel;
         let Some(b) = m.bytes().filter(|_| row < self.state.project.channels.len()) else { return };
         self.sync_live();
-        self.transport.midi(row, b, 200.0);
+        self.transport.midi(row, b, self.bend_cents(row));
     }
 
     fn midi_note_on(&mut self, ch: u8, key: u8, vel: u8) {
