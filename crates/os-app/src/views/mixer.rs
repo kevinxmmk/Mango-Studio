@@ -11,7 +11,7 @@ use std::f32::consts::PI;
 use os_ui::kit::lemon as lk;
 use os_ui::{Color, Font, Glyph, Rect};
 
-use super::{led_small, resize_zones, window_body, window_buttons, FrameInfo};
+use super::{led_small, window_body, window_buttons, FrameInfo};
 use crate::knobs::KnobId;
 use crate::app::{Action, Live, State, Ui, Win, TITLE_H};
 use crate::meters;
@@ -275,7 +275,6 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     cables(ui, s, strips, area, bottom, &visible, g);
 
     slot_panel(ui, s, Rect::new(r.right() - panel_w, r.y, panel_w, r.h));
-    resize_zones(ui, s, Win::Mixer, outer);
 }
 
 /// The routing cables (spec: ui/mixer.md §5): one from the current track's ⬇ into each of its send knobs, sagging

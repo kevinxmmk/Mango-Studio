@@ -28606,4 +28606,109 @@ mod tests {
         app.open_channel_window(row);
         assert_eq!(app.state.plugin_pos, (beside.0 + 120.0, beside.1 + 40.0), "the channel window reopens where it was moved");
     }
+
+    /// v0.13.42 — the user's exact Playlist state (screenshot 2026-12-05 18:59 WIB): phone 817x368, Browser hidden,
+    /// Playlist FLOATING at (31, 44, 786, 324) — not maximized, 31 px narrower than the workspace on the left, its
+    /// right edge on the screen edge — and the Channel Rack floating over its left edge, as in the screenshot.
+    fn playlist_panel_app(c: &mut Canvas) -> App {
+        let mut app = App::new(None);
+        app.state.screen = c.size();
+        app.state.show_browser = false;
+        frame(&mut app, c, None);
+        let work = app.state.work_rect();
+        let i = Win::Playlist.slot().unwrap();
+        app.state.wins[i].rect = Rect::new(31.0, work.y, 786.0, work.h);
+        app.state.wins[i].maxed = false;
+        app.state.rack_pos = (32.0, 96.0);
+        app.state.rack_size = (118.0, 208.0);
+        app.state.raise(Win::ChannelRack);
+        frame(&mut app, c, None);
+        app
+    }
+
+    /// v0.13.42 — the Playlist's left edge, mid-height, where the Rack floats over it: the edge must resize the
+    /// Playlist, not hit the Rack. Before the fix the Rack's body hit (`RackArea`, registered after the Playlist's
+    /// 5 px zone) won anywhere right of the window's edge, and the zone's free strip was 4 px wide. Two points:
+    /// (34, 200) sits on the Rack, (25, 200) sits outside the old zone — both must resize after the fix.
+    #[test]
+    fn playlist_left_edge_resize_wins_over_the_rack() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let app = playlist_panel_app(&mut c);
+        let s = &app.state;
+        assert!(!s.wins[Win::Playlist.slot().unwrap()].maxed, "the playlist floats, as in the screenshot");
+        let work = s.work_rect();
+        assert_eq!(s.win_rect(Win::Playlist), Rect::new(31.0, work.y, 786.0, work.h), "the user's rect");
+        for (x, y) in [(34.0, 200.0), (25.0, 200.0)] {
+            let hit = app.top_hit(x, y).expect("a hit at the playlist's left edge");
+            let action = &hit.action;
+            assert_eq!(
+                hit.action,
+                Action::WinResize(Win::Playlist, EDGE_L),
+                "the left edge resizes the playlist, not the rack, at ({x}, {y}): {action:?}"
+            );
+        }
+    }
+
+    /// v0.13.42 — the Playlist's right edge, a finger's aim a few px inside the screen edge: the old 5 px zone
+    /// (815..820, only ~2 px on-screen) missed it; the widened zone must catch it.
+    #[test]
+    fn playlist_right_edge_resize_is_reachable_by_a_finger() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let app = playlist_panel_app(&mut c);
+        let hit = app.top_hit(814.0, 200.0).expect("a hit near the playlist's right edge");
+        let action = &hit.action;
+        assert_eq!(
+            hit.action,
+            Action::WinResize(Win::Playlist, EDGE_R),
+            "a finger near the right edge resizes the playlist: {action:?}"
+        );
+    }
+
+    /// v0.13.42 — dragging the Playlist's left edge left widens the panel to the full workspace. The press is at
+    /// (34, 200): on the Rack in the old layout, so the old code starts no window resize there.
+    #[test]
+    fn dragging_the_playlist_left_edge_widens_it() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = playlist_panel_app(&mut c);
+        let work = app.state.work_rect();
+        app.mouse_move(34.0, 200.0);
+        app.mouse_down();
+        assert!(
+            matches!(app.drag, Some(Drag::WinResize { win: Win::Playlist, edges, .. }) if edges & EDGE_L != 0),
+            "pressing the left edge starts a window resize: {:?}",
+            app.drag
+        );
+        // The press started at x=34, so moving the finger to x=3 drags the edge 31 px left, to the workspace edge.
+        app.mouse_move(3.0, 200.0);
+        app.mouse_up();
+        let r = app.state.wins[Win::Playlist.slot().unwrap()].rect;
+        assert_eq!((r.x, r.w), (0.0, 817.0), "the playlist widened to the workspace: {r:?}");
+        assert_eq!((r.y, r.h), (work.y, work.h), "the height is unchanged: {r:?}");
+    }
+
+    /// v0.13.42 — the title-bar maximize button still maximizes the Playlist to the workspace, and the widened
+    /// corner zones do not cover it (or the close button).
+    #[test]
+    fn playlist_maximize_button_still_works_and_is_not_covered() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = playlist_panel_app(&mut c);
+        let _ = hit_rect(&app, &Action::CloseWin(Win::Playlist));
+        let b = hit_rect(&app, &Action::MaxWin(Win::Playlist));
+        click(&mut app, &mut c, b);
+        assert!(app.state.wins[Win::Playlist.slot().unwrap()].maxed, "the maximize button maximizes the playlist");
+        assert_eq!(app.state.win_rect(Win::Playlist), app.state.work_rect(), "maximized to the workspace");
+    }
+
+    /// v0.13.42 — the widened left zone must not steal taps on the Rack's own channel buttons (they sit just
+    /// right of the strip).
+    #[test]
+    fn rack_channel_buttons_still_work_over_the_playlist() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let app = playlist_panel_app(&mut c);
+        let b = hit_rect(&app, &Action::ChannelSelect(0));
+        assert!(b.x >= 36.0, "the first channel button sits right of the playlist's left resize strip: {b:?}");
+        let hit = app.top_hit(b.cx(), b.cy()).expect("a hit on the channel button");
+        let action = &hit.action;
+        assert_eq!(hit.action, Action::ChannelSelect(0), "the tap reaches the rack button: {action:?}");
+    }
 }

@@ -286,6 +286,16 @@ pub fn paint(ui: &mut Ui, s: &State, f: &FrameInfo) -> usize {
         ui.c.pop_clip();
         ui.win = None;
     }
+    // The resize edges of the floating windows go on last (v0.13.42): a window painted above another (the Channel
+    // Rack over the Playlist's left edge) must not steal the edge under it — the edge is the grab target, the
+    // window above it is not. Only windows this frame painted, so a covered window's edges do not steal taps from
+    // the one above it. (`resize_zones` itself skips maximized and collapsed windows.)
+    for (i, &win) in s.z.iter().enumerate() {
+        if docked_at.is_some_and(|d| i < d) {
+            continue;
+        }
+        resize_zones(ui, s, win, s.win_rect(win));
+    }
     }
     if !s.toolbar.hidden {
         // At Toolbars scaling (spec: ui/ui-scaling.md §1): the band works in its own px, `k` of the window's each, so
@@ -373,21 +383,25 @@ pub fn paint_area(s: &State, w: Win) -> Rect {
     }
 }
 
-/// Start of a Playlist / Mixer / Piano roll window: blocks clicks through it, and (once the
-/// content is painted, so the zones sit on top) `resize_zones` adds its resize edges.
+/// Start of a Playlist / Mixer / Piano roll window: blocks clicks through it. The resize edges are added by
+/// `views::paint` after every window, so they sit on top of the windows above (`resize_zones`).
 pub fn window_body(ui: &mut Ui, r: Rect) {
     ui.hit(r, Action::Swallow, "");
 }
 
-/// Resize edges of a floating window: thin strips along the sides and small corner squares,
-/// reaching 3 px outside the window. Not for maximized or collapsed windows.
+/// Resize edges of a floating window: strips along the sides and small corner squares, reaching outside the
+/// window. Not for maximized or collapsed windows. The strips are 12 px wide (8 outside, 4 inside): a finger
+/// needs a wider edge than a mouse, and the 5 px strip before this (v0.13.42) could not be grabbed on a phone —
+/// the Playlist's right edge sits on the screen edge, so only ~2 px of it was on-screen, and the Rack covering
+/// the Playlist's left edge left a 4 px free strip. The corners stay 8 px so they do not cover the title-bar
+/// buttons (the close button ends at the window's right edge minus 8).
 pub fn resize_zones(ui: &mut Ui, s: &State, win: Win, r: Rect) {
     let Some(i) = win.slot() else { return };
     if s.wins[i].maxed || s.wins[i].mini {
         return;
     }
     use crate::app::{EDGE_B, EDGE_L, EDGE_R, EDGE_T};
-    let (o, n, c) = (3.0, 2.0, 8.0);
+    let (o, n, c) = (8.0, 4.0, 8.0);
     let hint = "Drag to resize";
     let (x0, x1, y0, y1) = (r.x, r.right(), r.y, r.bottom());
     for (z, e) in [

@@ -13,7 +13,7 @@ use os_theme::waves::Waves;
 use os_ui::{Color, Font, Rect};
 
 use super::browser::Item;
-use super::{resize_zones, rgb, window_body, FrameInfo};
+use super::{rgb, window_body, FrameInfo};
 use crate::app::{Action, Seg, State, Ui, Win};
 use crate::icons::{self, Icon};
 use crate::playlist::{self as pl, Mark, Overlay, PGeom, PickKind, PlTool, MARKER_H, TITLE_H, TRACKS};
@@ -276,8 +276,9 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
         header(ui, s, &g, row, head_x, head_w);
     }
     ui.c.pop_clip();
-    resize_zones(ui, s, Win::Playlist, outer);
 }
+
+/// The time ruler above `grid`, 3 px under the (removed) overview bar's old band: 17 px tall.
 
 /// The time ruler above `grid`, 3 px under the (removed) overview bar's old band: 17 px tall.
 pub fn ruler_rect(s: &State, grid: Rect) -> Rect {

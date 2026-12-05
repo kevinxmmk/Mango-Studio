@@ -10,7 +10,7 @@ use os_model::Note;
 use os_ui::kit::lemon as lk;
 use os_ui::{Color, Font, Rect};
 
-use super::{resize_zones, window_body, FrameInfo};
+use super::{window_body, FrameInfo};
 use crate::app::{Action, Live, Scroll, State, Ui, Win};
 use crate::icons::{self, Icon};
 use crate::piano::{self, Geom, Lane, Overlay, Tool};
@@ -381,7 +381,6 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
         ui.scaled(super::popup_scale(ui.c.scale), |ui, k| lane_menu(ui, s, &l, k));
     }
     paint_note_bar(ui, s, &l, &g, notes, ch, &sel);
-    resize_zones(ui, s, Win::PianoRoll, outer);
 }
 
 /// The tap action bar (v0.13.36): Copy / Cut / Paste / Duplicate / Delete for the
