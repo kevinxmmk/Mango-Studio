@@ -1286,6 +1286,20 @@ impl State {
         w.slot().is_some_and(|i| self.wins[i].maxed && !self.wins[i].mini)
     }
 
+    /// Whether `w` is actually painted (v0.13.39): a shown window below the
+    /// maximized one is skipped by the paint loop (`views::paint`), so it is
+    /// invisible even though `shown(w)` is true — a tap that toggles on `shown`
+    /// alone hides a window the user never saw.
+    pub fn window_visible(&self, w: Win) -> bool {
+        if !self.shown(w) {
+            return false;
+        }
+        let Some(docked_at) = self.z.iter().rposition(|&x| self.is_max(x)) else {
+            return true;
+        };
+        self.z.iter().position(|&x| x == w).is_some_and(|i| i >= docked_at)
+    }
+
     /// The maximized window in front (the one filling the workspace), if any.
     pub fn docked(&self) -> Option<Win> {
         self.z.iter().rev().copied().find(|&w| self.is_max(w))
@@ -10280,8 +10294,13 @@ impl App {
     fn toggle_channel_window(&mut self, i: usize) {
         #[cfg(not(plugin_windows))]
         if self.state.shown(Win::Plugin) && self.state.plugin_channel == i {
-            self.state.hide(Win::Plugin);
-            return;
+            // Only a VISIBLE window toggles off (v0.13.39): a shown window buried
+            // below the maximized Playlist is invisible — a tap on its channel
+            // must raise it instead of hiding a window the user never saw.
+            if self.state.window_visible(Win::Plugin) {
+                self.state.hide(Win::Plugin);
+                return;
+            }
         }
         #[cfg(plugin_windows)]
         if self.state.hosted_rows.contains(&i) {
@@ -10292,7 +10311,7 @@ impl App {
         }
         let s = &mut self.state;
         let sampler = s.project.channels.get(i).is_some_and(|c| c.kind.is_sampler());
-        if !sampler && s.shown(Win::Plugin) && s.plugin_channel == i {
+        if !sampler && s.shown(Win::Plugin) && s.plugin_channel == i && s.window_visible(Win::Plugin) {
             s.hide(Win::Plugin);
         } else {
             self.open_channel_window(i);
@@ -14665,6 +14684,174 @@ mod tests {
         assert!(!app.state.shown(Win::Mixer), "the mixer closed");
         assert!(app.state.playlist.clip_bar.is_some(), "the bar is still there after the mixer closes");
         assert!(clip_bar_live(&app), "the bar's buttons are live again");
+    }
+
+    /// v0.13.39 probe A — the user's 09:53 state: an audio clip is picked, the
+    /// action bar is open, the pitch panel is off, the rack floats over the
+    /// playlist — and the bar sits over the grid, clear of the rack, as on the
+    /// phone (so the clip is placed at bar 16, not bar 1). Tapping a rack name
+    /// button must open that channel's window (on Linux: `pending_open`); the
+    /// bar's buttons must not steal the tap.
+    #[test]
+    fn rack_name_tap_opens_channel_window_with_clip_bar_open() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.z = vec![Win::Playlist];
+        app.paint(&mut c, None);
+        pl::arr_mut(&mut app.state).clips.clear();
+        let wav = std::env::temp_dir().join(format!("os-app-rack-bar-16-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48000, &[0.5; 384000]).unwrap();
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::add_audio_clip(&mut app.state, &wav.to_string_lossy(), 0, 16 * bar).expect("audio clip added");
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[ci]);
+        let on_clip = (body.cx(), body.cy());
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "a tap on a clip opens the bar");
+        app.state.raise(Win::ChannelRack);
+        frame(&mut app, &mut c, None);
+        assert!(clip_bar_live(&app), "the bar's buttons are live");
+        let row = app.state.project.channels.len() - 1;
+        let hr = hit_rect(&app, &Action::ChannelSelect(row));
+        let top = app.top_hit(hr.cx(), hr.cy()).map(|h| h.action.clone());
+        assert_eq!(top, Some(Action::ChannelSelect(row)), "the name button wins at its centre: {hr:?}");
+        assert_eq!(app.state.pending_open, None, "nothing pending before the tap");
+        touch_tap(&mut app, &mut c, hr.cx(), hr.cy());
+        assert_eq!(app.state.pending_open, Some(row), "the tap opens the channel window");
+        assert_eq!(app.state.selected_channel, row);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// v0.13.39 probe B — the pitch panel's full-width `Swallow` strip must not
+    /// eat a tap on a rack name button that sits in the bottom 56 px: the rack
+    /// is moved down so its last row lands in the strip, then the panel is
+    /// opened and the row is tapped.
+    #[test]
+    fn rack_name_tap_opens_channel_window_with_pitch_panel_open() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "rack-pitch");
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "a tap on a clip opens the bar");
+        let toggle = hit_rect(&app, &Action::ToggleClipPitch);
+        touch_tap(&mut app, &mut c, toggle.cx(), toggle.cy());
+        assert!(app.state.show_clip_pitch, "the button opened the panel");
+        let row = app.state.project.channels.len() - 1;
+        app.state.raise(Win::ChannelRack);
+        frame(&mut app, &mut c, None);
+        // Move the rack down so this row's name button sits in the panel's strip.
+        let hr = hit_rect(&app, &Action::ChannelSelect(row));
+        app.state.rack_pos.1 += (1080.0 - 28.0) - hr.cy();
+        frame(&mut app, &mut c, None);
+        let hr = hit_rect(&app, &Action::ChannelSelect(row));
+        assert!(hr.cy() > 1080.0 - 56.0, "the row sits in the panel's strip: {hr:?}");
+        let top = app.top_hit(hr.cx(), hr.cy()).map(|h| h.action.clone());
+        assert_eq!(top, Some(Action::ChannelSelect(row)), "the name button wins at its centre: {hr:?}");
+        touch_tap(&mut app, &mut c, hr.cx(), hr.cy());
+        assert_eq!(app.state.pending_open, Some(row), "the tap opens the channel window");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// v0.13.39 probe C — the action bar's circles must not eat a tap on a rack
+    /// name button they cover: a short clip at bar 1 keeps the bar near the
+    /// grid's left edge, the rack is slid under one of its circles, and the
+    /// row under that circle is tapped.
+    #[test]
+    fn rack_name_tap_opens_channel_window_with_clip_bar_over_the_rack() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, wav) = stretch_hold_app(&mut c, "rack-bar2");
+        let bar = 4 * u32::from(app.state.project.ppq);
+        pl::arr_mut(&mut app.state).clips[0].length = bar / 2;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&pl::clips(&app.state)[0]);
+        let on_clip = (body.cx(), body.cy());
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "a tap on a clip opens the bar");
+        frame(&mut app, &mut c, None);
+        assert!(clip_bar_live(&app), "the bar's buttons are live");
+        let circle = hit_rect(&app, &Action::ClipBar(pl::ClipBarAct::Copy));
+        // The row whose name button is closest to the circle (smallest move),
+        // slid under the circle.
+        let n = app.state.project.channels.len();
+        let mut best = (0usize, f32::MAX);
+        for row in 0..n {
+            if let Some(h) = app.hits.iter().rev().find(|h| h.action == Action::ChannelSelect(row)) {
+                let d = (h.rect.cy() - circle.cy()).abs();
+                if d < best.1 {
+                    best = (row, d);
+                }
+            }
+        }
+        let row = best.0;
+        app.state.raise(Win::ChannelRack);
+        frame(&mut app, &mut c, None);
+        let hr = hit_rect(&app, &Action::ChannelSelect(row));
+        app.state.rack_pos.0 += circle.cx() - hr.cx();
+        app.state.rack_pos.1 += circle.cy() - hr.cy();
+        frame(&mut app, &mut c, None);
+        let hr = hit_rect(&app, &Action::ChannelSelect(row));
+        assert!((hr.cx() - circle.cx()).abs() < 1.0 && (hr.cy() - circle.cy()).abs() < 1.0, "the row sits under the circle: {hr:?} vs {circle:?}");
+        let top = app.top_hit(hr.cx(), hr.cy()).map(|h| h.action.clone());
+        assert_eq!(top, Some(Action::ChannelSelect(row)), "the name button wins at its centre: {hr:?}");
+        touch_tap(&mut app, &mut c, hr.cx(), hr.cy());
+        assert_eq!(app.state.pending_open, Some(row), "the tap opens the channel window");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// v0.13.39 — a shown window buried below the maximized Playlist is
+    /// invisible: `window_visible` says so, so a tap on its channel raises it
+    /// instead of toggling off a window the user never saw (the Android
+    /// toggle branch itself is compiled out of this binary, so the helper is
+    /// what this test can pin down).
+    #[test]
+    fn buried_plugin_window_is_not_visible() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.is_max(Win::Playlist), "the playlist is maximized");
+        app.state.raise(Win::Plugin);
+        assert!(app.state.shown(Win::Plugin), "the plugin window is shown");
+        assert!(app.state.window_visible(Win::Plugin), "raised, it is visible");
+        // Clicking the playlist puts it on top: the plugin window is buried
+        // below the maximized one — still shown, no longer painted.
+        app.state.raise(Win::Playlist);
+        assert!(app.state.shown(Win::Plugin), "still shown after the playlist rises");
+        assert!(!app.state.window_visible(Win::Plugin), "buried below the maximized playlist: invisible");
+        frame(&mut app, &mut c, None);
+        assert!(!app.hits.iter().any(|h| h.win == Some(Win::Plugin)), "no plugin hit is registered while it is buried");
+        app.state.raise(Win::Plugin);
+        assert!(app.state.window_visible(Win::Plugin), "raised again, it is visible");
+    }
+
+    /// v0.13.39 — a non-sampler channel's window, buried below the maximized
+    /// Playlist, is raised by tapping its rack name — not toggled off while
+    /// invisible (the Android branch has the same guard; it is compiled out of
+    /// this binary, so this test pins the shared `window_visible` logic through
+    /// the desktop branch).
+    #[test]
+    fn rack_name_tap_raises_buried_channel_window() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.add_clip_channel(ChannelKind::Automation);
+        let row = app.state.project.channels.len() - 1;
+        assert!(app.state.shown(Win::Plugin), "an automation clip's channel window opens");
+        assert_eq!(app.state.plugin_channel, row);
+        // Bury it: raising the playlist puts the floating window behind the maximized one.
+        app.state.raise(Win::Playlist);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.shown(Win::Plugin), "still shown");
+        assert!(!app.state.window_visible(Win::Plugin), "buried: invisible");
+        // Tapping the channel name raises it instead of hiding it.
+        app.act(Action::ChannelSelect(row));
+        assert!(app.state.shown(Win::Plugin), "the tap raises the window, it does not hide it");
+        assert!(app.state.window_visible(Win::Plugin), "raised to the front");
+        assert_eq!(app.state.plugin_channel, row);
+        // And a visible window still toggles off: a second tap hides it.
+        app.act(Action::ChannelSelect(row));
+        assert!(!app.state.shown(Win::Plugin), "a visible window still toggles off");
     }
 
     /// The white-line bug (v0.13.38, the user's Playlist screenshot): a long clip scrolled

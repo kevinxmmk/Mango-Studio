@@ -1507,6 +1507,28 @@ fn paint_stretch_handle(ui: &mut Ui, r: Rect) {
     ui.c.fill_polygon(&[(x1 - 4.0, cy - 4.0), (x1 - 4.0, cy + 4.0), (x1, cy)], ink);
 }
 
+/// Windows that can cover the Playlist's overlay (v0.13.38, v0.13.39): the
+/// floating windows above it in z-order. The Channel rack is a docked side
+/// panel beside the grid, so it is not a cover for grid-clipped rects — but it
+/// is one for the screen-clamped action bar and the full-width pitch panel,
+/// which can sit over it.
+fn is_cover_window(w: Win, incl_rack: bool) -> bool {
+    matches!(
+        w,
+        Win::Mixer
+            | Win::PianoRoll
+            | Win::Plugin
+            | Win::Perf
+            | Win::Tapper
+            | Win::Touch
+            | Win::Strum
+            | Win::Arp
+            | Win::PianoDlg
+            | Win::Pitch
+            | Win::Tempo
+    ) || (incl_rack && w == Win::ChannelRack)
+}
+
 /// Whether a window above the Playlist in the z-order covers `area` (v0.13.38): the clip bar paints
 /// in the overlay pass, after every window, so a floating Mixer — or a channel window, or a dialog —
 /// would be drawn over by the selection outline, the handles and the action bar (the stale overlay of
@@ -1515,22 +1537,41 @@ fn paint_stretch_handle(ui: &mut Ui, r: Rect) {
 /// in the set: its area never meets a grid-clipped rect.
 fn covered_by_window(s: &State, area: Rect) -> bool {
     let Some(pos) = s.z.iter().position(|&w| w == Win::Playlist) else { return false };
-    s.z[pos + 1..].iter().any(|&w| {
-        matches!(
-            w,
-            Win::Mixer
-                | Win::PianoRoll
-                | Win::Plugin
-                | Win::Perf
-                | Win::Tapper
-                | Win::Touch
-                | Win::Strum
-                | Win::Arp
-                | Win::PianoDlg
-                | Win::Pitch
-                | Win::Tempo
-        ) && !super::paint_area(s, w).intersect(&area).is_empty()
-    })
+    s.z[pos + 1..].iter().any(|&w| is_cover_window(w, false) && !super::paint_area(s, w).intersect(&area).is_empty())
+}
+
+/// The parts of `r` not covered by a window above the Playlist (v0.13.39): the overlay paints after
+/// every window, so its hits would otherwise steal taps that belong to a window under it (a rack
+/// name button under the action bar's circles, or under the pitch panel's slider). The windows are
+/// rects, so the uncovered parts are x-segments of `r`.
+fn uncovered_segments(s: &State, r: Rect) -> Vec<Rect> {
+    let Some(pos) = s.z.iter().position(|&w| w == Win::Playlist) else { return vec![r] };
+    let mut cuts: Vec<(f32, f32)> = Vec::new();
+    for &w in &s.z[pos + 1..] {
+        if !is_cover_window(w, true) {
+            continue;
+        }
+        let a = super::paint_area(s, w).intersect(&r);
+        if !a.is_empty() {
+            cuts.push((a.x, a.right()));
+        }
+    }
+    if cuts.is_empty() {
+        return vec![r];
+    }
+    cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut segs = Vec::new();
+    let mut x = r.x;
+    for (cx0, cx1) in cuts {
+        if cx0 > x {
+            segs.push(Rect::new(x, r.y, cx0 - x, r.h));
+        }
+        x = x.max(cx1);
+    }
+    if x < r.right() {
+        segs.push(Rect::new(x, r.y, r.right() - x, r.h));
+    }
+    segs
 }
 
 fn paint_clip_bar(ui: &mut Ui, s: &State) {
@@ -1602,8 +1643,18 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
         let cx = x0 + D / 2.0 + i as f32 * (D + GAP);
         let cy = y + D / 2.0;
         let b = Rect::new(cx - D / 2.0, y, D, D);
+        // A circle over a window above the Playlist (v0.13.39): the rack's name button is
+        // under it, so the circle neither draws nor takes the tap — the tap belongs to the
+        // window under it. A partly covered circle still draws, its hit cut to the free part.
+        let segs = uncovered_segments(s, b);
+        if segs.is_empty() {
+            continue;
+        }
         let dim = act == pl::ClipBarAct::Snap && snap_off;
-        let hov = ui.hit(b, Action::ClipBar(act), act.hint());
+        let mut hov = false;
+        for seg in segs {
+            hov |= ui.hit(seg, Action::ClipBar(act), act.hint());
+        }
         let face = if hov { t.glyph } else { t.s(0x2a3136) };
         ui.c.fill_circle(cx, cy, D / 2.0, face);
         ui.c.stroke_circle(cx, cy, D / 2.0, 1.0, t.text.with_alpha(90));
@@ -1654,7 +1705,12 @@ fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
     let (bg, line) = (t.s(0x2f3335), t.s(0x16191a));
     ui.c.fill_rect(panel, bg);
     ui.c.fill_rect(Rect::new(panel.x, panel.y, panel.w, 1.0), line);
-    ui.hit(panel, Action::Swallow, "");
+    // The Swallow must not cover a window above the Playlist (v0.13.39): the panel is
+    // full-width, so a rack row in the bottom strip would lose its tap to the panel. One
+    // Swallow per uncovered x-segment instead of one for the whole strip.
+    for seg in uncovered_segments(s, panel) {
+        ui.hit(seg, Action::Swallow, "");
+    }
     // A stretch-fitted clip (resample method) ignores the channel pitch: the slider stays, dimmed, and says why
     // — the value is still stored and sounds again if the stretch is removed.
     let blocked = !pl::clip_pitch_applies(s, row);
@@ -1707,13 +1763,16 @@ fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
     let vlh = ui.c.line_height(val_font);
     ui.c.text(val_font, sw - 12.0 - value_w, cy - vlh / 2.0, dim(t.text), &value);
     // A finger-tall hit on the track: a tap jumps to that pitch, a drag slides it (`Drag::KnobX`).
+    // Like the Swallow, it is cut to the parts no window above the Playlist covers (v0.13.39).
     let hit = Rect::new(track.x, panel.y + 6.0, track.w, 44.0);
     let hint = if blocked {
         "Pitch doesn't move a stretched clip".to_string()
     } else {
         s.knob_text(id)
     };
-    ui.hit(hit, Action::Knob(id), hint);
+    for seg in uncovered_segments(s, hit) {
+        ui.hit(seg, Action::Knob(id), hint.clone());
+    }
 }
 
 /// The open playlist popup menu and its submenu, and the inline text box (drawn above everything).
