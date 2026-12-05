@@ -1477,8 +1477,10 @@ fn paint_resize_handles(ui: &mut Ui, r: Rect) {
     const W: f32 = 12.0;
     let h = 30.0f32.min(r.h - 8.0);
     let y = r.cy() - h / 2.0;
-    for x in [r.x + 1.0, r.right() - W - 1.0] {
-        let pill = Rect::new(x, y, W, h);
+    // The right pill's rect is shared with the press handler (`pl::loop_handle_rect`, v0.13.38),
+    // so what is painted is what grabs.
+    let right = pl::loop_handle_rect(&r).expect("checked above");
+    for pill in [Rect::new(r.x + 1.0, y, W, h), right] {
         ui.c.fill_rrect(pill, 5.0, Color::rgb(0xffffff));
         ui.c.stroke_rrect(pill, 5.0, 1.0, Color::rgb(0x2a3136).with_alpha(140));
         // The grip: one dark vertical line down the pill's middle.
@@ -1497,12 +1499,38 @@ fn paint_stretch_handle(ui: &mut Ui, r: Rect) {
     ui.c.stroke_rrect(hr, 6.0, 1.0, Color::rgb(0x2a3136).with_alpha(140));
     // The ↔: a horizontal bar with an arrowhead at each end.
     let cy = hr.cy();
-    let x0 = hr.x + 6.0;
-    let x1 = hr.right() - 6.0;
+    let x0 = hr.x + 5.0;
+    let x1 = hr.right() - 5.0;
     let ink = Color::rgb(0x2a3136);
     ui.c.fill_rect(Rect::new(x0 + 4.0, cy - 1.0, (x1 - x0 - 8.0).max(2.0), 2.0), ink);
     ui.c.fill_polygon(&[(x0 + 4.0, cy - 4.0), (x0 + 4.0, cy + 4.0), (x0, cy)], ink);
     ui.c.fill_polygon(&[(x1 - 4.0, cy - 4.0), (x1 - 4.0, cy + 4.0), (x1, cy)], ink);
+}
+
+/// Whether a window above the Playlist in the z-order covers `area` (v0.13.38): the clip bar paints
+/// in the overlay pass, after every window, so a floating Mixer — or a channel window, or a dialog —
+/// would be drawn over by the selection outline, the handles and the action bar (the stale overlay of
+/// the report, still visible on top of the Mixer). The Pitch dialog already has its own guard; this is
+/// the general one. The Channel rack is a docked side panel beside the grid, not a cover, so it is not
+/// in the set: its area never meets a grid-clipped rect.
+fn covered_by_window(s: &State, area: Rect) -> bool {
+    let Some(pos) = s.z.iter().position(|&w| w == Win::Playlist) else { return false };
+    s.z[pos + 1..].iter().any(|&w| {
+        matches!(
+            w,
+            Win::Mixer
+                | Win::PianoRoll
+                | Win::Plugin
+                | Win::Perf
+                | Win::Tapper
+                | Win::Touch
+                | Win::Strum
+                | Win::Arp
+                | Win::PianoDlg
+                | Win::Pitch
+                | Win::Tempo
+        ) && !super::paint_area(s, w).intersect(&area).is_empty()
+    })
 }
 
 fn paint_clip_bar(ui: &mut Ui, s: &State) {
@@ -1526,12 +1554,20 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
         && let Some(c) = pl::clips(s).get(*i)
     {
         let r = g.clip_rect(c);
-        ui.c.stroke_rrect(r.outset(1.0), 2.0, 2.0, Color::rgb(0xffffff));
-        paint_resize_handles(ui, r);
-        // The stretch handle: audio clips only — a pattern clip stretches
-        // nothing, so it keeps just the loop handles.
-        if pl::source_kind(s, c.source) == pl::PickKind::Audio {
-            paint_stretch_handle(ui, r);
+        // The outline follows the clip's VISIBLE part (v0.13.38): `clip_rect` is the clip's
+        // whole length, so a long clip scrolled off-screen left drew its top and bottom edges
+        // across the Browser, the track headers and the channel rack — the two white lines of
+        // the report. The handles keep the full rect: a pill off-screen simply does not show,
+        // and a visible pill already sits on the clip's real edge.
+        let vr = r.intersect(&grid);
+        if !vr.is_empty() && !covered_by_window(s, vr) {
+            ui.c.stroke_rrect(vr.outset(1.0), 2.0, 2.0, Color::rgb(0xffffff));
+            paint_resize_handles(ui, r);
+            // The stretch handle: audio clips only — a pattern clip stretches
+            // nothing, so it keeps just the loop handles.
+            if pl::source_kind(s, c.source) == pl::PickKind::Audio {
+                paint_stretch_handle(ui, r);
+            }
         }
     }
     let Some(bar) = s.playlist.clip_bar else { return };
@@ -1540,7 +1576,7 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
     let r = g.clip_rect(&c);
     // Five Ø44 px circles, 8 px apart: 252 px wide. Above the clip; below it when
     // there is no room above; clamped to the screen. Below the clip, an audio
-    // clip's stretch handle (v0.13.22) sticks 20 px under its bottom edge, so
+    // clip's stretch handle (v0.13.22) sticks 15 px under its bottom edge, so
     // the bar must clear the pill there — otherwise the pill's press lands on
     // a bar button and never reaches the grid.
     const D: f32 = 44.0;
@@ -1555,6 +1591,11 @@ fn paint_clip_bar(ui: &mut Ui, s: &State) {
         y = r.bottom() + if pill { 26.0 } else { 6.0 };
     }
     y = y.min((sh - D - 4.0).max(4.0));
+    // The bar belongs to the clip: when a window above the Playlist covers where the bar
+    // would sit, the bar stays hidden with the outline (v0.13.38).
+    if covered_by_window(s, Rect::new(x0, y, w, D)) {
+        return;
+    }
     let font = Font::new(12);
     let snap_off = pl::grid_snap(s) == pl::Snap::None;
     for (i, act) in pl::ClipBarAct::ALL.into_iter().enumerate() {
@@ -1594,6 +1635,15 @@ fn paint_clip_pitch_panel(ui: &mut Ui, s: &State) {
     let [i] = s.playlist.sel.as_slice() else { return };
     let Some(c) = pl::clips(s).get(*i) else { return };
     if pl::source_kind(s, c.source) != pl::PickKind::Audio {
+        return;
+    }
+    // The same cover guard as the clip bar (v0.13.38): the panel is a full-width strip at the
+    // bottom of the screen, so it would paint over a floating Mixer too. The check uses the
+    // clip's visible rect, not the panel's — the panel spans the whole width and would always
+    // meet the docked rack.
+    let Some(grid) = grid_of(s) else { return };
+    let g = PGeom::new(s, grid);
+    if covered_by_window(s, g.clip_rect(c).intersect(&grid)) {
         return;
     }
     let Some(row) = pl::audio_clip_row(s, c) else { return };

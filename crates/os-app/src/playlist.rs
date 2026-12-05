@@ -3467,29 +3467,49 @@ fn edge(r: Rect, x: f32, zone: f32) -> i32 {
     }
 }
 
-/// The stretch handle's rect for a selected clip (v0.13.22): a finger-sized
+/// The stretch handle's rect for a selected clip (v0.13.22, shrunk v0.13.38): a finger-sized
 /// pill straddling the clip's bottom-right corner — FLM's ↔ button, centred
 /// on the right edge and just below the bottom edge, so it never collides
 /// with the vertically-centred loop pill. `None` when the clip is too small
 /// to hold it. Only audio clips get one (the paint and the press check that).
+/// v0.13.38: 32x24 was huge on a phone (about 94x70 physical px at the user's 470 DPI, three
+/// times wider than the loop pill) and crowded the loop handle out of reach, so the pill is
+/// 24x18 now — still a deliberate target for matching a clip's tempo, no longer the
+/// biggest thing in the corner.
 pub fn stretch_handle_rect(r: &Rect) -> Option<Rect> {
     if r.w < 60.0 || r.h < 24.0 {
         return None;
     }
-    Some(Rect::new(r.right() - 16.0, r.bottom() - 4.0, 32.0, 24.0))
+    Some(Rect::new(r.right() - 12.0, r.bottom() - 3.0, 24.0, 18.0))
 }
 
 /// The stretch handle's press zone: the pill, fattened for a finger, plus the clip's bottom-right corner band.
 /// A press here starts a stretch drag, never a move or a paint. Select is the handle-manipulation mode
 /// (v0.13.31, user 2026-12-03 20:45 WIB): its zone is ~60 px wide, so a finger lands on the handle.
+/// v0.13.38: the zone is wide BELOW the clip (a finger that misses the pill still grabs it, v0.13.31)
+/// but thin INSIDE it — the old band reached 24 px into the clip and swallowed the loop pill on short
+/// rows, so a press on the loop handle started a stretch instead of a loop resize. The band now starts
+/// 4 px inside the clip; the pill's outset is what reaches in, 8 px in Select, 6 px otherwise.
 pub fn stretch_handle_hit_rect(r: &Rect, select: bool) -> Option<Rect> {
     let pill = stretch_handle_rect(r)?;
     let (pill_out, band) = if select {
-        (14.0, Rect::new(r.right() - 28.0, r.bottom() - 24.0, 40.0, 36.0))
+        (8.0, Rect::new(r.right() - 26.0, r.bottom() - 4.0, 47.0, 20.0))
     } else {
-        (6.0, Rect::new(r.right() - 14.0, r.bottom() - 12.0, 24.0, 22.0))
+        (6.0, Rect::new(r.right() - 20.0, r.bottom() - 4.0, 41.0, 20.0))
     };
     Some(pill.outset(pill_out).union(&band))
+}
+
+/// The right loop pill's rect, as `paint_resize_handles` paints it (v0.13.38): the press handler gives
+/// a press on the pill itself to the loop resize, never to the stretch handle — the stretch zone reaches
+/// into the clip and used to steal the loop pill on short rows. `None` when the clip holds no handles
+/// (the same early return as the paint).
+pub fn loop_handle_rect(r: &Rect) -> Option<Rect> {
+    if r.w < 40.0 || r.h < 14.0 {
+        return None;
+    }
+    let h = 30.0f32.min(r.h - 8.0);
+    Some(Rect::new(r.right() - 13.0, r.cy() - h / 2.0, 12.0, h))
 }
 
 /// The stretch handle's clip: the one selected audio clip, when the press
@@ -3846,8 +3866,12 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 // bottom-right corner of the one selected audio clip starts a
                 // stretch drag, not a loop resize. Only the clicked clip goes
                 // along (the handle only paints for a single selection).
+                // v0.13.38: never when the press is on the loop pill itself — the
+                // stretch zone reaches into the clip and used to steal the loop
+                // handle on short rows, so the loop handle could not be dragged.
                 if s.playlist.sel.as_slice() == [i]
                     && source_kind(s, c.source) == PickKind::Audio
+                    && !loop_handle_rect(&r).is_some_and(|lr| lr.contains(x, y))
                     && stretch_handle_hit_rect(&r, matches!(tool, PlTool::Select)).is_some_and(|hr| hr.contains(x, y))
                 {
                     let orig = vec![(i, c)];

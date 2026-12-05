@@ -14637,6 +14637,78 @@ mod tests {
         app.hits.iter().any(|h| matches!(h.action, Action::ClipBar(_)))
     }
 
+    /// The stale-overlay bug (v0.13.38, the user's Mixer screenshot): with a clip selected, opening
+    /// the floating Mixer left the playlist's clip bar — the white selection outline, the handles
+    /// and the action bar — painted on top of the Mixer. The overlay paints after every window, and
+    /// a floating Mixer does not change `docked()`, so `in_front(Playlist)` stays true; the bar
+    /// needs the general cover guard. While the Mixer covers the clip the bar hides; closing the
+    /// Mixer brings it back, the selection untouched.
+    #[test]
+    fn clip_bar_hides_when_the_mixer_covers_the_clip() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert!(app.state.playlist.clip_bar.is_some(), "a tap on a clip opens the bar");
+        frame(&mut app, &mut c, None);
+        assert!(clip_bar_live(&app), "the bar's buttons are live");
+        // Open the Mixer over the clip: a floating window covering the whole workspace.
+        let work = app.state.work_rect();
+        app.state.wins[Win::Mixer.slot().unwrap()] = WinState { rect: work, maxed: false, mini: false };
+        app.state.raise(Win::Mixer);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.shown(Win::Mixer), "the mixer opened");
+        assert!(!clip_bar_live(&app), "no clip-bar hit while the mixer covers the clip");
+        assert!(app.state.playlist.clip_bar.is_some(), "the selection is untouched");
+        // Closing the Mixer brings the bar back.
+        app.state.hide(Win::Mixer);
+        frame(&mut app, &mut c, None);
+        assert!(!app.state.shown(Win::Mixer), "the mixer closed");
+        assert!(app.state.playlist.clip_bar.is_some(), "the bar is still there after the mixer closes");
+        assert!(clip_bar_live(&app), "the bar's buttons are live again");
+    }
+
+    /// The white-line bug (v0.13.38, the user's Playlist screenshot): a long clip scrolled
+    /// off-screen left drew its selection outline as two white lines across the whole screen —
+    /// the outline followed the clip's whole `clip_rect`, not the part visible in the grid.
+    /// The outline is clipped to the grid now: white on the clip's visible part, nothing left
+    /// of the grid (over the Browser and the track headers).
+    #[test]
+    fn selection_outline_clipped_to_the_grid() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        // A long clip on track 1, then scroll right so its left part leaves the screen.
+        pl::arr_mut(&mut app.state).clips[0].length = 8 * bar;
+        app.state.playlist.sel = vec![0];
+        let bw = app.state.playlist_bar_w;
+        app.state.playlist_scroll = (2.0 * bw, 0.0);
+        frame(&mut app, &mut c, None);
+        let grid = app.pl_grid().expect("the playlist grid");
+        let g = pl::PGeom::new(&app.state, grid);
+        let clip = pl::clips(&app.state)[0];
+        let r = g.clip_rect(&clip);
+        let vr = r.intersect(&grid);
+        assert!(!vr.is_empty(), "part of the clip is visible: {r:?} in {grid:?}");
+        assert!(r.x < grid.x, "the clip starts off-screen left: {r:?}");
+        let w = c.pixmap.width() as usize;
+        let px = c.pixmap.pixels();
+        let white = |x: f32, y: f32| -> bool {
+            let (xi, yi) = (x as usize, y as usize);
+            let p = px[yi * w + xi];
+            p.red() > 235 && p.green() > 235 && p.blue() > 235
+        };
+        // The outline's top and bottom lines, on the clip's visible part…
+        for y in [vr.y, vr.bottom() - 1.0] {
+            assert!(white(vr.cx(), y), "the outline marks the visible clip at y={y}");
+        }
+        // …and nothing left of the grid, where the lines used to run.
+        for y in [vr.y, vr.bottom() - 1.0] {
+            assert!(!white(grid.x - 10.0, y), "no outline line over the track headers at y={y}");
+            assert!(!white(100.0, y), "no outline line over the browser at y={y}");
+        }
+    }
+
     #[test]
     fn pitch_dialog_toolbar_wraps_on_a_narrow_screen() {
         // A portrait phone (393x873 logical): the dialog is narrow, so the toolbar must wrap
@@ -20972,6 +21044,63 @@ mod tests {
         assert!((i64::from(clip.length) - i64::from(orig.length) - i64::from(bar)).abs() <= 2, "one bar longer: {} -> {}", orig.length, clip.length);
         assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "no stretch time from a loop drag");
         let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The loop handle on an audio clip, in Select mode (v0.13.38): a touch press on the loop
+    /// pill's centre used to start a STRETCH — the stretch handle's grab zone reached 24 px into
+    /// the clip and swallowed the loop pill on short rows — so the clip could not be loop-extended
+    /// at all. The press on the pill itself is a loop resize now: the clip extends a bar, no
+    /// stretch time is set anywhere.
+    #[test]
+    fn select_touch_on_loop_pill_resizes_instead_of_stretching() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, wav) = stretch_hold_app(&mut c, "looppill");
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let ci = pl::clips(&app.state).len() - 1;
+        let orig = pl::clips(&app.state)[ci];
+        let row = app.state.project.channels.len() - 1;
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let r = g.clip_rect(&pl::clips(&app.state)[ci]);
+        let pill = pl::loop_handle_rect(&r).expect("a loop pill");
+        // The press itself, before any move: a loop resize, not a stretch.
+        app.touch_press = true;
+        app.state.playlist.last_clip = None;
+        app.mouse_move(pill.cx(), pill.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::ResizeR { .. }))), "a press on the loop pill resizes: {:?}", app.drag);
+        app.mouse_up();
+        app.touch_press = false;
+        // And the drag extends the clip a bar, with no stretch.
+        app.state.playlist.last_clip = None;
+        touch_drag(&mut app, &mut c, pill.cx(), pill.cy(), pill.cx() + g.bar_w, pill.cy());
+        let clip = pl::clips(&app.state)[ci];
+        assert!((i64::from(clip.length) - i64::from(orig.length) - i64::from(bar)).abs() <= 2, "one bar longer: {} -> {}", orig.length, clip.length);
+        assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "no stretch time from a loop drag");
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The stretch pill's size and grab zone (v0.13.38, pure geometry): the pill is 24x18 now
+    /// (32x24 was three times wider than the loop pill and crowded it out), and the grab zone
+    /// no longer covers the loop pill's centre — in either tool — while the stretch pill's own
+    /// centre still grabs.
+    #[test]
+    fn stretch_pill_is_24x18_and_its_zone_clears_the_loop_pill() {
+        use crate::playlist as pl;
+        let r = Rect::new(100.0, 100.0, 400.0, 45.0);
+        let pill = pl::stretch_handle_rect(&r).expect("a stretch handle");
+        assert_eq!((pill.w, pill.h), (24.0, 18.0), "the pill shrank: {pill:?}");
+        assert_eq!((pill.x, pill.y), (r.right() - 12.0, r.bottom() - 3.0), "centred on the corner: {pill:?}");
+        let lp = pl::loop_handle_rect(&r).expect("a loop pill");
+        for select in [false, true] {
+            let zone = pl::stretch_handle_hit_rect(&r, select).expect("a grab zone");
+            assert!(!zone.contains(lp.cx(), lp.cy()), "the loop pill's centre is not stretch territory (select={select}): {zone:?}");
+            assert!(zone.contains(pill.cx(), pill.cy()), "the stretch pill's own centre still grabs (select={select})");
+        }
     }
 
     /// The stretch handle's end snaps to the grid like the loop handle: with
