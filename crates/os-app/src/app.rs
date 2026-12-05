@@ -66,11 +66,13 @@ impl Win {
         }
     }
 
-    /// Smallest outer size (the layouts stay intact down to this).
+    /// Smallest outer size (the layouts stay intact down to this). The Mixer's floor is the pitch corrector's
+    /// (240): its slot rows and faders are built to squish that far (v0.13.40), and a 400 px floor is taller than
+    /// a phone's workspace, so a small Mixer would be forced back over the screen's bottom edge.
     pub fn min_size(self) -> (f32, f32) {
         match self {
             Win::Playlist => (520.0, 220.0),
-            Win::Mixer => (560.0, 400.0),
+            Win::Mixer => (560.0, 240.0),
             Win::PianoRoll => (540.0, 320.0),
             _ => (0.0, 0.0),
         }
@@ -4727,6 +4729,12 @@ impl App {
                 crate::layout::fl_default(&mut self.state);
             } else if first && crate::layout::narrow(&self.state) && crate::layout::playlist_adrift(&self.state) {
                 crate::layout::phone(&mut self.state);
+            }
+            // A desktop-sized Mixer rect restored on a small screen (v0.13.40): centred at the pitch corrector's
+            // size on the first paint, before the user opens it. Only when it does not fit — a Mixer placed by
+            // hand, and the FL layout's bottom strip, are left alone.
+            if first && crate::layout::mixer_too_big(&self.state) {
+                crate::layout::center_mixer(&mut self.state);
             }
             if damage.is_some() {
                 self.invalidate();
@@ -14684,6 +14692,86 @@ mod tests {
         assert!(!app.state.shown(Win::Mixer), "the mixer closed");
         assert!(app.state.playlist.clip_bar.is_some(), "the bar is still there after the mixer closes");
         assert!(clip_bar_live(&app), "the bar's buttons are live again");
+    }
+
+    /// v0.13.40 — the user's Mixer screenshot (00:21): a desktop-sized Mixer rect restored on the phone paints
+    /// full-width and taller than the screen. On the first paint the rect is centred at the pitch corrector's
+    /// size instead.
+    #[test]
+    fn mixer_too_big_on_a_phone_gets_the_pitch_dialog_size_centred() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = App::new(None);
+        // The App default: a desktop-sized floating rect, 1321x435. The screen size is only
+        // taken from the canvas at paint time, so tell the fresh state it is a phone first.
+        app.state.screen = c.size();
+        assert!(crate::layout::mixer_too_big(&app.state), "the default rect overflows a phone workspace");
+        frame(&mut app, &mut c, None);
+        let s = &app.state;
+        let work = s.work_rect();
+        let w = crate::layout::MIXER_SIZE.0.min((work.w - 48.0).max(320.0));
+        let h = crate::layout::MIXER_SIZE.1.min((work.h * 0.8).max(240.0));
+        let r = s.wins[Win::Mixer.slot().unwrap()].rect;
+        assert_eq!((r.w, r.h), (w, h), "the pitch corrector's size, clamped to the workspace");
+        assert_eq!(
+            (r.x, r.y),
+            ((work.x + (work.w - w) / 2.0).round(), (work.y + (work.h - h) / 2.0).round()),
+            "centred in the workspace"
+        );
+        assert!(r.x >= work.x && r.right() <= work.right() && r.y >= work.y && r.bottom() <= work.bottom(), "fully inside the workspace: {r:?} in {work:?}");
+        // And it paints exactly there: the new minimum height (240) no longer forces it taller.
+        assert_eq!(s.win_rect(Win::Mixer), r, "float_rect keeps the centred rect");
+        // The phone layout starts with the Mixer closed (`phone()`); opening it later — the user's
+        // tap — shows it at the centred rect, not the desktop one.
+        app.state.raise(Win::Mixer);
+        frame(&mut app, &mut c, None);
+        let s = &app.state;
+        assert!(s.shown(Win::Mixer) && s.in_front(Win::Mixer), "the mixer is open, in front");
+        assert_eq!(s.win_rect(Win::Mixer), r, "the opened mixer paints at the centred rect");
+    }
+
+    /// v0.13.40 — a Mixer that fits is left alone, and the FL layout's bottom strip is not "too big" either: a
+    /// first start lays it out full-width and the repair must not shrink it to a dialog.
+    #[test]
+    fn mixer_that_fits_stays_where_it_is() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        let before = app.state.wins[Win::Mixer.slot().unwrap()].rect;
+        assert!(!crate::layout::mixer_too_big(&app.state), "the default rect fits a desktop workspace");
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.wins[Win::Mixer.slot().unwrap()].rect, before, "untouched");
+        let mut wide = App::new(None);
+        wide.state.fl_layout = true;
+        frame(&mut wide, &mut c, None);
+        let work = wide.state.work_rect();
+        assert_eq!(wide.state.win_rect(Win::Mixer).w, work.w, "the mixer the workspace width, as in FL");
+        assert_eq!(wide.state.wins[Win::Mixer.slot().unwrap()].rect.w, work.w, "the strip rect kept");
+    }
+
+    /// v0.13.40 — at the centred pitch-dialog size every Mixer control stays reachable: the FX slots in the right
+    /// panel, a strip fader, the horizontal scrollbar and the title bar — and the same at the new minimum height.
+    #[test]
+    fn mixer_at_pitch_dialog_size_keeps_everything_reachable() {
+        use crate::mixer::MHit;
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut c, None);
+        assert!(app.state.shown(Win::Mixer), "the mixer is open");
+        fn has(app: &App, a: &Action) -> bool {
+            app.hits.iter().any(|h| &h.action == a)
+        }
+        assert!(has(&app, &Action::Mix(MHit::SlotName(0))), "FX slot 1 is hit-testable");
+        assert!(has(&app, &Action::Fader(0)), "the master fader is hit-testable");
+        assert!(has(&app, &Action::Fader(1)), "an insert fader is hit-testable");
+        assert!(has(&app, &Action::Scrollbar(Scroll::MixerX)), "the strips' scrollbar is hit-testable");
+        assert!(has(&app, &Action::WinDrag(Win::Mixer)), "the title bar is hit-testable");
+        // At the new minimum height the same controls are still there.
+        let i = Win::Mixer.slot().unwrap();
+        let r = app.state.wins[i].rect;
+        app.state.wins[i].rect = Rect::new(r.x, r.y, r.w, 240.0);
+        frame(&mut app, &mut c, None);
+        assert!(has(&app, &Action::Mix(MHit::SlotName(0))), "FX slot 1 at minimum height");
+        assert!(has(&app, &Action::Fader(0)), "the master fader at minimum height");
+        assert!(has(&app, &Action::Scrollbar(Scroll::MixerX)), "the scrollbar at minimum height");
     }
 
     /// v0.13.39 probe A — the user's 09:53 state: an audio clip is picked, the

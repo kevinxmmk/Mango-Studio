@@ -109,6 +109,40 @@ pub fn phone(s: &mut State) {
     }
 }
 
+/// The pitch corrector's dialog size (640x400, clamped to the screen in `open_pitch`): the Mixer opens at the same
+/// size, centred, when the rect it was left with does not fit the workspace there is. A desktop-sized rect restored
+/// on a phone (1321x435 in an 817x368 screen) paints full-width and taller than the screen — `float_rect` only
+/// clamps it to the screen, and the Mixer's 400 px minimum height forces it over the bottom edge.
+pub const MIXER_SIZE: (f32, f32) = (640.0, 400.0);
+
+/// Whether the Mixer's stored rect is bigger than the workspace: its floating paint would be clamped to the screen
+/// and still overflow it. A Mixer the user placed by hand that fits is left alone, and so is one maximized or
+/// collapsed on purpose (its paint is the workspace or its title bar by choice, not by an overflowing rect).
+pub fn mixer_too_big(s: &State) -> bool {
+    let Some(i) = Win::Mixer.slot() else { return false };
+    let ws = s.wins[i];
+    let w = s.work_rect();
+    !ws.maxed && !ws.mini && w.w > 0.0 && w.h > 0.0 && (ws.rect.w > w.w || ws.rect.h > w.h)
+}
+
+/// The Mixer at the pitch corrector's size, centred in the workspace (`open_pitch`'s clamp, against the work rect
+/// instead of the screen: `keep` confines the Mixer to the workspace, so a screen-centred rect would be pushed
+/// right and its window buttons cut off while the Browser is shown). On a phone with the Browser shown that is
+/// 560x275, centred, with the Playlist visible around it; without the Browser 640x275, exactly the dialog's size.
+/// A maximized Mixer is left maximized: only the floating rect is repaired.
+pub fn center_mixer(s: &mut State) {
+    let Some(i) = Win::Mixer.slot() else { return };
+    let w = s.work_rect();
+    let mw = MIXER_SIZE.0.min((w.w - 48.0).max(320.0));
+    let mh = MIXER_SIZE.1.min((w.h * 0.8).max(240.0));
+    let ws = s.wins[i];
+    s.wins[i] = WinState {
+        rect: Rect::new((w.x + (w.w - mw) / 2.0).round(), (w.y + (w.h - mh) / 2.0).round(), mw, mh),
+        maxed: ws.maxed,
+        mini: ws.mini,
+    };
+}
+
 /// The Playlist is mostly outside the workspace — a window dragged off leaves only its title bar's strip in it
 /// (`win_clamp::KEEP_W` at the sides, `KEEP_TOP` above the bottom): less than half of it is inside. The saved layout
 /// of a phone run can leave it there, its title bar ("Playlist - Arrangement › Pattern 1") half cut off at the
