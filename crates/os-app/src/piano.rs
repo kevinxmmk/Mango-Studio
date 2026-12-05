@@ -490,7 +490,16 @@ pub fn note_resize_hit(g: &Geom, n: &Note, select: bool) -> Option<Rect> {
     // The band must not swallow a short note whole: never past 60% of the note, so the body stays grabbable.
     let band_in = band_in.min(nr.w * 0.6);
     let band = Rect::new(nr.right() - band_in, nr.y, band_in + 10.0, nr.h);
-    Some(pill.outset(pill_out).union(&badge.outset(badge_out)).union(&band))
+    let hit = pill.outset(pill_out).union(&badge.outset(badge_out)).union(&band);
+    // v0.13.41: the zone must never cover more than the note's right third —
+    // a finger grabbing a short note's centre to move it landed in the Select
+    // band (30 px in, pill outset 16 px) and resized the note instead (the
+    // video of 2026-12-05: one-step C4/A3/F3 notes). The visible pill sits on
+    // the note's right edge, so it stays inside the zone; the body — most of
+    // a short note — is a move again. The old end zone (`resize_zone`, a
+    // third capped at 8 px) already draws the same line.
+    let left = hit.x.max(nr.right() - nr.w / 3.0);
+    Some(Rect::new(left, hit.y, hit.right() - left, hit.h))
 }
 
 /// Where the current pattern plays in the song: each clip of it that sounds (not muted, on a track that is on), as

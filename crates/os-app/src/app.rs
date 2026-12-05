@@ -994,6 +994,12 @@ pub enum Drag {
     NoteDrawPending { x0: f32, y0: f32 },
     /// Select tool marquee from (x0, y0); `base` = selection kept (Ctrl adds).
     Marquee { x0: f32, y0: f32, base: Vec<usize> },
+    /// Select tool on empty piano grid, touch only: the press has not
+    /// committed yet (v0.13.41). A drag that starts at once scrolls the view;
+    /// a press held past MARQUEE_ARM first, then dragged, marquees. `base`
+    /// is the selection a marquee would keep (Ctrl adds); a tap deselects
+    /// on release, as the marquee press did.
+    PianoPending { x0: f32, y0: f32, at: std::time::Instant, base: Vec<usize> },
     /// Slice tool line, Zoom tool box, Playback scrub.
     Slice,
     ZoomBox { x0: f32, y0: f32 },
@@ -4884,6 +4890,13 @@ impl App {
     /// tap-vs-drag share this one distance.
     pub(crate) const TOUCH_SLOP_PX: f64 = 32.0;
 
+    /// How long a touch press on empty piano-roll grid must be held before a
+    /// drag becomes a marquee instead of a scroll (v0.13.41). Short enough to
+    /// feel like a beat, long enough that an ordinary scroll drag — one motion,
+    /// press then drag — never waits for it; and far below the 550 ms long-press,
+    /// so a held press still opens its menu.
+    pub(crate) const MARQUEE_ARM: std::time::Duration = std::time::Duration::from_millis(200);
+
     /// The touch slop in logical pixels: how far a finger may travel and still be a tap, not
     /// a drag — `TOUCH_SLOP_PX` at the canvas scale (Poco X3 Pro ~2.75 → ~11.6 px; tests
     /// at scale 1.0 → 32 px). The playlist's tap-vs-drag uses this so a hold, whose
@@ -5957,6 +5970,24 @@ impl App {
         self.mouse = (x, y);
         self.tooltip_pause();
         self.hold_moved(x, y);
+        // A pending Select press commits on the first move past the touch slop
+        // (v0.13.41): a drag that starts at once scrolls the view, a press held
+        // past MARQUEE_ARM first, then dragged, marquees. Converting before the
+        // match lets the new drag handle this very move; the scroll is anchored
+        // at the press point, so the whole drag moves the view.
+        if let Some(Drag::PianoPending { x0, y0, at, base }) = self.drag.clone() {
+            if (x - x0).abs().max((y - y0).abs()) >= self.touch_slop() {
+                if at.elapsed() >= Self::MARQUEE_ARM {
+                    if let Some(ch) = piano::channel(&self.state) {
+                        let pat = self.state.pattern;
+                        self.state.piano.select(pat, ch, base.clone());
+                    }
+                    self.drag = Some(Drag::Marquee { x0, y0, base });
+                } else {
+                    self.start_scroll_drag_at(&[Scroll::PianoX, Scroll::PianoY], (x0, y0));
+                }
+            }
+        }
         if let Some(d) = self.drag.clone() {
             match d {
                 Drag::Browser { item, label, m0, started, preselected } => self.browser_drag_move(label, m0, started, item, preselected),
@@ -6083,6 +6114,10 @@ impl App {
                         }
                     }
                     self.damage_piano();
+                }
+                Drag::PianoPending { .. } => {
+                    // Still waiting: the finger has not moved past the touch slop, so
+                    // the commit above did not run — nothing to do until it does.
                 }
                 Drag::Slice => {
                     if let Some(g) = self.piano_geom() {
@@ -7276,9 +7311,15 @@ impl App {
     /// empty grid in Select mode share this (v0.13.31 — the scroll bars are gone, so the finger
     /// scrolls instead).
     pub fn start_scroll_drag(&mut self, targets: &[Scroll]) {
-        let (x, y) = self.mouse;
+        self.start_scroll_drag_at(targets, self.mouse);
+    }
+
+    /// Start a grab-scroll drag of `targets` anchored at `at` (v0.13.41: the
+    /// piano roll's pending press scrolls from its press point, so the whole
+    /// drag moves the view, not just the part after the commit).
+    pub fn start_scroll_drag_at(&mut self, targets: &[Scroll], at: (f32, f32)) {
         let axes = targets.iter().map(|&t| (t, matches!(t, Scroll::PianoY | Scroll::PlaylistY), self.scroll_get(t), -1.0)).collect();
-        self.drag = Some(Drag::Scroll { m0: (x, y), axes });
+        self.drag = Some(Drag::Scroll { m0: at, axes });
     }
 
     /// Two-finger pan (v0.13.31): move the view under the fingers' midpoint by (`dx`, `dy`)
@@ -7966,6 +8007,31 @@ impl App {
                             let t = crate::piano_snap::place(&self.state, &g, g.tick_at(self.mouse.0), self.alt);
                             let (x, y) = self.mouse;
                             self.state.playlist.popup = Some(crate::piano_tools::paste_menu(&self.state, t, x, y));
+                        }
+                    }
+                }
+            }
+            Some(Drag::PianoPending { x0, y0, .. }) => {
+                // A touch tap on empty grid: the finger never moved past the slop,
+                // so nothing committed (v0.13.41). The tap deselects — the marquee
+                // press did that at once, this one only on the release, so a scroll
+                // drag never clears the selection — and with something copied, the
+                // Paste menu at the tapped tick, as the marquee's release does. A
+                // long-press's lift is not a tap (`touch_press` is off for it, as
+                // for the marquee).
+                if self.touch_press && !self.touch_right {
+                    if let Some(ch) = piano::channel(&self.state) {
+                        let pat = self.state.pattern;
+                        self.state.piano.select(pat, ch, Vec::new());
+                    }
+                    if !self.state.piano.clipboard.is_empty() {
+                        let slop = self.touch_slop();
+                        if (self.mouse.0 - x0).abs() <= slop && (self.mouse.1 - y0).abs() <= slop {
+                            if let Some(g) = self.piano_geom() {
+                                let t = crate::piano_snap::place(&self.state, &g, g.tick_at(self.mouse.0), self.alt);
+                                let (x, y) = self.mouse;
+                                self.state.playlist.popup = Some(crate::piano_tools::paste_menu(&self.state, t, x, y));
+                            }
                         }
                     }
                 }
@@ -9340,17 +9406,22 @@ impl App {
                     return;
                 }
                 Tool::Select if note.is_none() => {
-                    // A drag on empty grid marquees — for touch too (v0.13.36). The
-                    // v0.13.31 scroll branch sent a finger's drag to `start_scroll_drag`
-                    // whenever nothing was selected, which made marquee unreachable for
-                    // touch and note copy-paste with it (the video of 2026-12-04 shows
-                    // the drag scrolling instead of selecting). Touch scroll in the
-                    // piano roll is the two-finger pan (`pan_by`); the mouse is
-                    // unchanged (it marqueed already). The playlist keeps its
-                    // one-finger scroll: its clip bar already solves clip copy-paste.
+                    // A touch press on empty grid has not committed yet (v0.13.41): a drag
+                    // that starts at once scrolls the view — the one-finger scroll v0.13.31
+                    // gave the piano roll, which v0.13.36 traded for the marquee and the
+                    // user now wants back — while a press held past MARQUEE_ARM first,
+                    // then dragged, marquees (v0.13.36 copy-paste). The selection is left
+                    // alone until the drag commits, so scrolling never deselects; a tap
+                    // deselects on the release, as the marquee press did. The mouse
+                    // marquees at once, as before: it has the wheel and middle-drag for
+                    // scrolling, and the playlist keeps its one-finger scroll either way.
                     let base = if self.ctrl { s.piano.selection(s.pattern, Some(ch)) } else { Vec::new() };
-                    s.piano.select(s.pattern, ch, base.clone());
-                    self.drag = Some(Drag::Marquee { x0: x, y0: y, base });
+                    if self.touch_press {
+                        self.drag = Some(Drag::PianoPending { x0: x, y0: y, at: std::time::Instant::now(), base });
+                    } else {
+                        s.piano.select(s.pattern, ch, base.clone());
+                        self.drag = Some(Drag::Marquee { x0: x, y0: y, base });
+                    }
                     self.damage_piano();
                     return;
                 }
@@ -20173,6 +20244,20 @@ mod tests {
         frame(app, c, None);
     }
 
+    /// A finger's drag after holding the press past `MARQUEE_ARM` (v0.13.41):
+    /// the press, a pause, then the move and the lift. A held press marquees;
+    /// an immediate one scrolls (see `touch_drag`).
+    fn touch_hold_drag(app: &mut App, c: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32) {
+        app.touch_press = true;
+        app.mouse_move(x0, y0);
+        app.mouse_down();
+        app.touch_press = false;
+        std::thread::sleep(App::MARQUEE_ARM + std::time::Duration::from_millis(50));
+        app.mouse_move(x1, y1);
+        app.mouse_up();
+        frame(app, c, None);
+    }
+
     /// Tap one of the action bar's buttons: the bar paints its hits in a frame, then a
     /// plain click on the button's centre.
     fn click_clip_bar(app: &mut App, c: &mut Canvas, act: crate::playlist::ClipBarAct) {
@@ -20392,23 +20477,83 @@ mod tests {
         assert_eq!(mine(&app)[0].position, orig.position + 24, "the move survives the long-press");
     }
 
-    /// A finger's drag on empty piano-roll grid in Select mode marquees (v0.13.36),
-    /// instead of scrolling the view as v0.13.31 made it do: the scroll branch stole
-    /// the drag, so marquee — and note copy-paste with it — was unreachable for touch.
-    /// Touch scroll in the piano roll is the two-finger pan (`pan_by`); the playlist
-    /// keeps its one-finger scroll (its clip bar already solves clip copy-paste).
+    /// A finger's drag on empty piano-roll grid in Select mode scrolls the view
+    /// at once (v0.13.41): the one-finger scroll v0.13.31 gave the piano roll,
+    /// which v0.13.36 traded for the marquee and the user now wants back. The
+    /// drag leaves the selection alone — the deselect waits for a tap's release —
+    /// and opens no menu. The playlist keeps its one-finger scroll.
     #[test]
-    fn touch_drag_on_empty_piano_grid_in_select_marquees_instead_of_scrolling() {
+    fn touch_drag_on_empty_piano_grid_in_select_scrolls_at_once() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
+        app.state.project = test_project();
         app.state.z = vec![Win::PianoRoll];
         app.state.selected_channel = 0;
         app.state.piano.tool = Tool::Select;
         frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state).unwrap();
+        let p = piano::pattern_mut(&mut app.state);
+        p.notes.retain(|n| n.channel != ch);
+        for &(pos, length, key) in &[(0, 96, 60), (96, 48, 64)] {
+            p.notes.push(Note { length, key, ..Note::step(ch, pos) });
+        }
+        p.notes.sort_by_key(|n| n.position);
+        app.state.piano.select(app.state.pattern, ch, vec![0, 1]);
+        frame(&mut app, &mut c, None);
         let g = app.piano_geom().unwrap();
-        let (x0, y0) = (g.x_of(10.0), g.y_of(60) + 8.0);
+        // Empty grid: past both notes (they end at tick 144), key 60's row.
+        let (x0, y0) = (g.x_of(300.0), g.y_of(60) + 8.0);
         let (sx0, sy0) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
-        touch_drag(&mut app, &mut c, x0, y0, x0 - 100.0, y0 - 50.0);
+        // Press, then move, and check the drag mid-flight before the lift.
+        app.touch_press = true;
+        app.mouse_move(x0, y0);
+        app.mouse_down();
+        app.touch_press = false;
+        app.mouse_move(x0 - 100.0, y0 - 50.0);
+        assert!(matches!(app.drag, Some(Drag::Scroll { .. })), "an immediate drag scrolls");
+        assert!(app.scroll_get(Scroll::PianoX) > sx0, "dragging left scrolls right");
+        assert!(app.scroll_get(Scroll::PianoY) > sy0, "dragging up scrolls down");
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)), vec![0, 1], "the scroll drag keeps the selection");
+        assert!(app.state.playlist.popup.is_none(), "a scroll drag opens no menu");
+    }
+
+    /// A finger's drag on empty piano-roll grid in Select mode marquees when the
+    /// press is held past MARQUEE_ARM first (v0.13.41): the marquee — and note
+    /// copy-paste with it — stays reachable for touch, now behind a short hold
+    /// instead of stealing every drag. The view does not scroll.
+    #[test]
+    fn touch_hold_drag_on_empty_piano_grid_in_select_marquees() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::PianoRoll];
+        app.state.selected_channel = 0;
+        app.state.piano.tool = Tool::Select;
+        frame(&mut app, &mut c, None);
+        let ch = piano::channel(&app.state).unwrap();
+        let p = piano::pattern_mut(&mut app.state);
+        p.notes.retain(|n| n.channel != ch);
+        for &(pos, length, key) in &[(0, 96, 60), (96, 48, 64), (192, 96, 67)] {
+            p.notes.push(Note { length, key, ..Note::step(ch, pos) });
+        }
+        p.notes.sort_by_key(|n| n.position);
+        app.state.piano.clear_selection();
+        frame(&mut app, &mut c, None);
+        let g = app.piano_geom().unwrap();
+        let (sx0, sy0) = (app.scroll_get(Scroll::PianoX), app.scroll_get(Scroll::PianoY));
+        // Press, hold past MARQUEE_ARM, then drag across the first two notes' rows.
+        app.touch_press = true;
+        app.mouse_move(g.x_of(0.0) + 2.0, g.y_of(64) - 4.0);
+        app.mouse_down();
+        app.touch_press = false;
+        std::thread::sleep(App::MARQUEE_ARM + std::time::Duration::from_millis(50));
+        app.mouse_move(g.x_of(150.0), g.y_of(60) + 22.0);
+        assert!(matches!(app.drag, Some(Drag::Marquee { .. })), "a held drag marquees");
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)).len(), 2, "the marquee takes the first two notes");
         assert_eq!(app.scroll_get(Scroll::PianoX), sx0, "a marquee drag does not scroll");
         assert_eq!(app.scroll_get(Scroll::PianoY), sy0, "a marquee drag does not scroll");
         assert!(app.state.playlist.popup.is_none(), "a marquee drag opens no menu");
@@ -20541,7 +20686,8 @@ mod tests {
         let g = app.piano_geom().unwrap();
         // Drag a marquee across the first two notes' rows (keys 60–64), short of the third (key 67).
         // The start is just inside the grid (x_of(0) is the grid's left edge; left of it are the keys).
-        touch_drag(&mut app, &mut c, g.x_of(0.0) + 2.0, g.y_of(64) - 4.0, g.x_of(150.0), g.y_of(60) + 22.0);
+        // The drag is held first (v0.13.41): an immediate drag scrolls, a held one marquees.
+        touch_hold_drag(&mut app, &mut c, g.x_of(0.0) + 2.0, g.y_of(64) - 4.0, g.x_of(150.0), g.y_of(60) + 22.0);
         assert_eq!(app.state.piano.selection(app.state.pattern, Some(ch)).len(), 2, "the marquee takes the first two notes");
         // Copy + Paste: both land again at the play-start marker.
         click_note_bar(&mut app, &mut c, NoteBarAct::Copy);
