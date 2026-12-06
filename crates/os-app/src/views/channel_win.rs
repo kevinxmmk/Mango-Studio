@@ -42,8 +42,14 @@ pub fn bounds(s: &State) -> Rect {
 /// The docked effect window's height: its fixed rows and the parameter list, at most the workspace's (issue #117).
 fn fx_win_h(s: &State) -> f32 {
     let rows = s.plugin_fx.map_or(0, |(t, k)| s.params.visible(crate::plugins::fx_key(t, k)).count());
+    // The docked effect window grows for its parameter list (issue #117): its height is the header plus the whole
+    // list, so a parameter-rich effect (the EQ lists 36 rows) grew to the workspace's full height on a phone
+    // (v0.13.44). The list scrolls inside the window, so the height is capped at 80% of the workspace and the rest
+    // of the list scrolls.
     let want = 30.0 + FX_LIST_Y + rows as f32 * PARAM_ROW + 8.0;
-    want.max(SIZE.1).min(s.work_rect().h.max(SIZE.1))
+    let work_h = s.work_rect().h;
+    let cap = (work_h * 0.8).max(SIZE.1).min(work_h);
+    want.max(SIZE.1).min(cap)
 }
 
 /// How far the docked effect window's parameter list can scroll (issue #117).

@@ -14464,6 +14464,145 @@ mod tests {
         assert!((v - want).abs() < 1e-4, "the bar set the parameter from the x: {v}");
     }
 
+    /// v0.13.44 — every docked effect window was too big on a phone: the EQ's 36-row list grew the window to the
+    /// workspace's full height. The window is now capped at 80% of the workspace and centred on first open, and the
+    /// list scrolls inside it.
+    #[test]
+    fn fx_window_with_many_parameters_is_capped_and_centred_on_a_phone() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.plugins.effects = crate::plugins::builtin_effects();
+        app.state.screen = c.size();
+        let work = app.state.work_rect();
+        // The EQ (36 visible parameters) and the Reverb (15) both grew past the phone's work area before the cap.
+        for (name, slot) in [("Mango Parametric EQ", 0u8), ("Mango Reverb", 1u8)] {
+            let index = app.plugins.effect_index(name).unwrap_or_else(|| panic!("built-in {name}"));
+            app.plugins.create_effect(1, slot, index, None).expect("the effect in a mixer slot");
+        }
+        app.params_tick();
+        let key = crate::plugins::fx_key(1, 0);
+        let rows = app.state.params.visible(key).count();
+        assert!(rows >= 30, "the EQ lists its bands' parameters: {rows}");
+        app.toggle_fx_window(1, 0);
+        assert!(app.state.shown(Win::Plugin) && app.state.plugin_fx == Some((1, 0)));
+        frame(&mut app, &mut c, None);
+        let s = &app.state;
+        let win = views::channel_win::rect(s);
+        let cap = (work.h * 0.8).max(views::channel_win::SIZE.1).min(work.h);
+        assert_eq!(win.h, cap, "capped at 80% of the workspace: {win:?} in {work:?}");
+        assert!(win.h < work.h, "no longer the full height");
+        assert_eq!(
+            (win.x, win.y),
+            ((work.x + (work.w - win.w) / 2.0).round(), (work.y + (work.h - win.h) / 2.0).round()),
+            "centred in the workspace"
+        );
+        assert!(win.right() <= work.right() && win.bottom() <= work.bottom(), "fully inside the workspace: {win:?} in {work:?}");
+        assert!(views::channel_win::param_scroll_max(s) > 0.0, "the list still scrolls");
+        // Switching to the Reverb's window keeps the cap (and the centred place, since it was not moved by hand).
+        app.toggle_fx_window(1, 1);
+        frame(&mut app, &mut c, None);
+        let win = views::channel_win::rect(&app.state);
+        assert_eq!(win.h, cap, "the reverb capped too: {win:?}");
+        assert_eq!(
+            (win.x, win.y),
+            ((work.x + (work.w - win.w) / 2.0).round(), (work.y + (work.h - win.h) / 2.0).round()),
+            "still centred"
+        );
+    }
+
+    /// v0.13.44 — the capped effect window keeps its parameters reachable: the first bar drags, the wheel over the
+    /// parameter names scrolls the list, and the last parameter's bar is hit-testable after scrolling to the bottom.
+    #[test]
+    fn capped_fx_window_keeps_its_parameters_reachable() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.plugins.effects = crate::plugins::builtin_effects();
+        app.state.screen = c.size();
+        let index = app.plugins.effect_index(crate::plugins::LEMON_EQ).expect("built-in EQ");
+        app.plugins.create_effect(1, 0, index, None).expect("EQ in a mixer slot");
+        app.toggle_fx_window(1, 0);
+        app.params_tick();
+        frame(&mut app, &mut c, None);
+        let key = crate::plugins::fx_key(1, 0);
+        let (first, last) = {
+            let mut vis = app.state.params.visible(key);
+            (vis.next().map(|(i, _)| i).unwrap(), vis.last().map(|(i, _)| i).unwrap())
+        };
+        // The first bar drags its parameter (mirror the desktop params test).
+        let id0 = crate::knobs::KnobId::Param(key, first);
+        let bar = hit_rect(&app, &Action::Knob(id0));
+        assert!(bar.w > 30.0, "the first parameter bar painted");
+        app.mouse_move(bar.x + bar.w / 2.0, bar.cy());
+        app.mouse_down();
+        app.mouse_move(bar.x + bar.w * 0.9, bar.cy());
+        app.mouse_up();
+        let v = app.state.knob(id0);
+        let steps = app.state.params.lists.get(&key).and_then(|l| l.params.get(first)).map_or(0, |e| e.steps);
+        let want = if steps > 0 { (0.9 * steps as f32).round() / steps as f32 } else { 0.9 };
+        assert!((v - want).abs() < 1e-4, "the bar set the parameter from the x: {v}");
+        // The wheel over the parameter names (the list, not a bar) scrolls the list.
+        let max = views::channel_win::param_scroll_max(&app.state);
+        assert!(max > 0.0, "the capped list scrolls");
+        let list = hit_rect(&app, &Action::FxParamList);
+        app.mouse_move(list.x + 30.0, list.cy());
+        app.wheel(0.0, 1.0, false, false);
+        assert!(app.state.fx_param_scroll > 0.0, "a wheel row scrolls the list");
+        // Scrolled to the bottom, the last parameter's bar is hit-testable.
+        app.state.fx_param_scroll = max;
+        frame(&mut app, &mut c, None);
+        let id_last = crate::knobs::KnobId::Param(key, last);
+        let bar_last = hit_rect(&app, &Action::Knob(id_last));
+        assert!(bar_last.w > 30.0, "the last parameter bar painted after scrolling");
+    }
+
+    /// v0.13.44 — on a desktop the cap only binds a very long list: the EQ is capped at 80% of the workspace, while
+    /// the plain channel window keeps its 200 px height.
+    #[test]
+    fn fx_window_that_fits_keeps_its_size_on_desktop() {
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.plugins.effects = crate::plugins::builtin_effects();
+        app.state.screen = c.size();
+        let work = app.state.work_rect();
+        let index = app.plugins.effect_index(crate::plugins::LEMON_EQ).expect("built-in EQ");
+        app.plugins.create_effect(1, 0, index, None).expect("EQ in a mixer slot");
+        app.params_tick();
+        let key = crate::plugins::fx_key(1, 0);
+        let rows = app.state.params.visible(key).count() as f32;
+        let want = 30.0 + 104.0 + rows * views::channel_win::PARAM_ROW + 8.0;
+        app.toggle_fx_window(1, 0);
+        frame(&mut app, &mut c, None);
+        let win = views::channel_win::rect(&app.state);
+        let cap = (work.h * 0.8).max(views::channel_win::SIZE.1).min(work.h);
+        assert_eq!(win.h, want.min(cap), "the EQ capped at 80% of the desktop workspace: {win:?} in {work:?}");
+        assert!(win.h < want, "the long list is capped even on a desktop");
+        // The plain channel window (no effect) keeps its old height.
+        app.open_channel_window(2);
+        frame(&mut app, &mut c, None);
+        assert_eq!(views::channel_win::rect(&app.state).h, views::channel_win::SIZE.1, "the channel window unchanged");
+    }
+
+    /// v0.13.44 — a plugin window the user dragged by hand keeps its place when an effect window opens (the same
+    /// rule as the channel window).
+    #[test]
+    fn fx_window_moved_by_hand_stays_where_it_was() {
+        let Ok(mut c) = Canvas::new(817, 368, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.plugins.effects = crate::plugins::builtin_effects();
+        app.state.screen = c.size();
+        let index = app.plugins.effect_index(crate::plugins::LEMON_EQ).expect("built-in EQ");
+        app.plugins.create_effect(1, 0, index, None).expect("EQ in a mixer slot");
+        app.state.plugin_moved = true;
+        app.state.plugin_pos = (300.0, 100.0);
+        app.toggle_fx_window(1, 0);
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.plugin_pos, (300.0, 100.0), "a hand-moved window stays where it was dragged");
+    }
+
     /// The pattern clips' pitch cache (issue #137): a pattern's sorted distinct keys come back shared while its
     /// notes stand, an edit rebuilds them, and another pattern's entry is untouched.
     #[test]

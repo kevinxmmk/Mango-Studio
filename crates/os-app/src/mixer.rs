@@ -1874,7 +1874,8 @@ impl App {
     /// stays unused.
     #[cfg_attr(plugin_windows, allow(dead_code))]
     pub(crate) fn toggle_fx_window(&mut self, track: u16, slot: u8) {
-        if self.state.plugin_fx == Some((track, slot)) && self.state.shown(crate::app::Win::Plugin) {
+        let was_shown = self.state.shown(crate::app::Win::Plugin);
+        if self.state.plugin_fx == Some((track, slot)) && was_shown {
             self.state.hide(crate::app::Win::Plugin);
         } else {
             // The parameter list reads the instance's parameters (`views::channel_win::paint_fx`), so its rows are
@@ -1883,6 +1884,11 @@ impl App {
             select(&mut self.state, track, false);
             self.state.plugin_fx = Some((track, slot));
             self.state.fx_param_scroll = 0.0;
+            // A fresh effect window opens centred in the workspace (v0.13.44); a window the user dragged by hand
+            // keeps its place, like the channel window, and one already open keeps its place when its slot changes.
+            if !was_shown && !self.state.plugin_moved {
+                crate::layout::center_fx(&mut self.state);
+            }
             self.state.raise(crate::app::Win::Plugin);
         }
         self.invalidate();

@@ -143,6 +143,18 @@ pub fn center_mixer(s: &mut State) {
     };
 }
 
+/// The docked effect window centred in the workspace (v0.13.44): it opened wherever the last plugin window sat,
+/// which on a phone could be half off-screen. Only the position is centred — the size comes from
+/// `views::channel_win::rect`, which already caps the height.
+pub fn center_fx(s: &mut State) {
+    let r = views::channel_win::rect(s);
+    let w = s.work_rect();
+    s.plugin_pos = (
+        (w.x + (w.w - r.w) / 2.0).round(),
+        (w.y + (w.h - r.h) / 2.0).round(),
+    );
+}
+
 /// The Playlist is mostly outside the workspace — a window dragged off leaves only its title bar's strip in it
 /// (`win_clamp::KEEP_W` at the sides, `KEEP_TOP` above the bottom): less than half of it is inside. The saved layout
 /// of a phone run can leave it there, its title bar ("Playlist - Arrangement › Pattern 1") half cut off at the
