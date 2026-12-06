@@ -5988,6 +5988,21 @@ impl App {
                 }
             }
         }
+        // The playlist's pending press (v0.13.43, the same shape as `PianoPending` above):
+        // a touch press on empty grid in Select commits on the first move past the touch
+        // slop — to a marquee when the finger first held still ~200 ms, else to a scroll.
+        // Converting before the match lets the new drag handle this very move; the
+        // selection is untouched until the marquee commits, so a scroll never deselects.
+        if let Some(Drag::Pl(crate::playlist::PlDrag::PlPending { x0, y0, at, base })) = self.drag.clone() {
+            if (x - x0).abs().max((y - y0).abs()) >= self.touch_slop() {
+                if at.elapsed() >= Self::MARQUEE_ARM {
+                    self.state.playlist.sel = base.clone();
+                    self.drag = Some(Drag::Pl(crate::playlist::PlDrag::Marquee { x0, y0, base }));
+                } else {
+                    self.start_scroll_drag_at(&[Scroll::PlaylistX, Scroll::PlaylistY], (x0, y0));
+                }
+            }
+        }
         if let Some(d) = self.drag.clone() {
             match d {
                 Drag::Browser { item, label, m0, started, preselected } => self.browser_drag_move(label, m0, started, item, preselected),
@@ -7125,7 +7140,7 @@ impl App {
     fn zoom_set(&mut self, t: Scroll, z: f32) {
         match t {
             Scroll::PianoX => self.state.piano.px_per_beat = z.clamp(6.0, 1600.0),
-            Scroll::PlaylistX => self.state.playlist_bar_w = z.clamp(4.0, 600.0),
+            Scroll::PlaylistX => self.state.playlist_bar_w = crate::playlist::clamp_bar_w(z),
             _ => {}
         }
     }
@@ -7683,6 +7698,17 @@ impl App {
                     None
                 }
             }
+            // A tap on empty grid with the Select tool (v0.13.43): the pending press never
+            // cleared the selection, so the tap must — with something copied it opens the
+            // Paste menu (the tap deselects first, like the Marquee tap whose press had
+            // already cleared it); without a clipboard it only deselects.
+            pl::PlDrag::PlPending { x0, y0, .. } => {
+                if (x - x0).abs().max((y - y0).abs()) < self.touch_slop() {
+                    self.empty_tap().or(Some(pl::PlTap::Deselect))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -7714,8 +7740,15 @@ impl App {
                 }
             }
             pl::PlTap::Empty { tick, track } => {
+                // A tap on empty grid deselects first (v0.13.43): the Marquee tap's press had
+                // already cleared the selection, the pending tap's had not — clearing here
+                // covers both, and is a no-op for the former.
+                self.state.playlist.sel.clear();
                 let (x, y) = self.mouse;
                 self.state.playlist.popup = Some(pl::empty_menu(tick, track, x, y));
+            }
+            pl::PlTap::Deselect => {
+                self.state.playlist.sel.clear();
             }
         }
         self.invalidate();
@@ -8432,7 +8465,7 @@ impl App {
         if pl_area {
             let gx = self.pl_grid.map_or(481.0, |g| g.x);
             let bar = (self.state.playlist_scroll.0 + x - gx) / self.state.playlist_bar_w;
-            self.state.playlist_bar_w = (self.state.playlist_bar_w * factor).clamp(4.0, 600.0);
+            self.state.playlist_bar_w = crate::playlist::clamp_bar_w(self.state.playlist_bar_w * factor);
             self.state.playlist_scroll.0 = (bar * self.state.playlist_bar_w - (x - gx)).max(0.0);
             self.invalidate();
             return;
@@ -8800,7 +8833,7 @@ impl App {
             _ if pl_area && (ctrl || (!shift && matches!(area, Some(Action::PlRuler | Action::PlMarkers)))) => {
                 let gx = self.pl_grid.map_or(481.0, |g| g.x);
                 let bar = (s.playlist_scroll.0 + x - gx) / s.playlist_bar_w;
-                s.playlist_bar_w = (s.playlist_bar_w * 1.25f32.powf(dy + dx)).clamp(4.0, 600.0);
+                s.playlist_bar_w = crate::playlist::clamp_bar_w(s.playlist_bar_w * 1.25f32.powf(dy + dx));
                 s.playlist_scroll.0 = (bar * s.playlist_bar_w - (x - gx)).max(0.0);
                 Some(Win::Playlist)
             }
@@ -14310,7 +14343,7 @@ mod tests {
         let gx = app.pl_grid.map_or(481.0, |g| g.x);
         let bar = (scroll + x - gx) / bar_w;
         app.pinch_zoom(2.0, x, y);
-        assert!((app.state.playlist_bar_w - (bar_w * 2.0).clamp(4.0, 600.0)).abs() < 0.01, "twice as wide");
+        assert!((app.state.playlist_bar_w - crate::playlist::clamp_bar_w(bar_w * 2.0)).abs() < 0.01, "twice as wide");
         assert!((app.state.playlist_scroll.0 - (bar * app.state.playlist_bar_w - (x - gx)).max(0.0)).abs() < 0.01, "the bar under the midpoint stays put");
         app.pinch_zoom(0.5, x, y);
         assert!((app.state.playlist_bar_w - bar_w).abs() < 0.01, "and back out to where it was");
@@ -21503,6 +21536,313 @@ mod tests {
         assert!((i64::from(clip.length) - i64::from(orig.length) - i64::from(bar)).abs() <= 2, "one bar longer: {} -> {}", orig.length, clip.length);
         assert_eq!(app.state.project.channels[row].sound.stretch, [0; 4], "no stretch time from a loop drag");
         let _ = std::fs::remove_file(&wav);
+    }
+
+    /// The loop pill sits outside the clip (v0.13.43, FLM-style): a pill inside the clip
+    /// covered the waveform, and the user asked for it to live outside, in the empty grid.
+    #[test]
+    fn loop_pill_sits_outside_the_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let r = g.clip_rect(&pl::clips(&app.state)[0]);
+        let pill = pl::loop_handle_rect(&r).expect("a loop pill");
+        assert_eq!(pill.x, r.right() + 1.0, "one pixel out, in the empty grid: {pill:?} vs clip {r:?}");
+        assert!(pill.x >= r.right(), "the pill is fully outside the clip");
+    }
+
+    /// A touch press on the outside pill still extends the clip (v0.13.43): the pill moved
+    /// out of the clip, but its grab still resizes — the clip extends a bar, and the view
+    /// stays put while it does.
+    #[test]
+    fn touch_press_on_the_outside_pill_extends_the_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let orig = pl::clips(&app.state)[0];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let r = g.clip_rect(&pl::clips(&app.state)[0]);
+        let pill = pl::loop_handle_rect(&r).expect("a loop pill");
+        let scroll0 = app.state.playlist_scroll;
+        // The press itself: a loop resize.
+        app.touch_press = true;
+        app.mouse_move(pill.cx(), pill.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::ResizeR { .. }))), "a press on the outside pill resizes: {:?}", app.drag);
+        app.mouse_up();
+        app.touch_press = false;
+        // The drag extends the clip a bar, and the view stays put. The double-click
+        // detector (`last_clip`) is cleared first, or the press is swallowed as a
+        // double-click opening the piano roll (as the v0.13.38 pill test does).
+        app.state.playlist.last_clip = None;
+        touch_drag(&mut app, &mut c, pill.cx(), pill.cy(), pill.cx() + g.bar_w, pill.cy());
+        let clip = pl::clips(&app.state)[0];
+        assert!((i64::from(clip.length) - i64::from(orig.length) - i64::from(bar)).abs() <= 2, "one bar longer: {} -> {}", orig.length, clip.length);
+        assert_eq!(clip.position, orig.position, "the start stays");
+        assert_eq!(app.state.playlist_scroll, scroll0, "the view stays put while the clip extends");
+    }
+
+    /// The outside pill beats the neighbour clip (v0.13.43): a clip starting exactly where
+    /// the selected clip ends sits under the pill — pressing the pill still resizes the
+    /// selected clip, and the neighbour is untouched.
+    #[test]
+    fn outside_pill_beats_the_neighbour_clip() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        // A second clip starting exactly where the first ends: its body sits under the first clip's outside pill.
+        pl::place(&mut app.state, 0, 2 * bar);
+        let orig0 = pl::clips(&app.state)[0];
+        let orig1 = pl::clips(&app.state)[1];
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let r0 = g.clip_rect(&pl::clips(&app.state)[0]);
+        let pill = pl::loop_handle_rect(&r0).expect("a loop pill");
+        let r1 = g.clip_rect(&pl::clips(&app.state)[1]);
+        assert!(r1.contains(pill.cx(), pill.cy()), "the pill sits on the neighbour's body: {pill:?} in {r1:?}");
+        app.touch_press = true;
+        app.mouse_move(pill.cx(), pill.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::ResizeR { .. }))), "a press on the pill resizes the selected clip: {:?}", app.drag);
+        app.mouse_up();
+        app.touch_press = false;
+        // The double-click detector (`last_clip`) is cleared first, or the press is
+        // swallowed as a double-click opening the piano roll.
+        app.state.playlist.last_clip = None;
+        touch_drag(&mut app, &mut c, pill.cx(), pill.cy(), pill.cx() + g.bar_w, pill.cy());
+        let clip0 = pl::clips(&app.state)[0];
+        let clip1 = pl::clips(&app.state)[1];
+        assert!((i64::from(clip0.length) - i64::from(orig0.length) - i64::from(bar)).abs() <= 2, "the selected clip extends a bar");
+        assert_eq!(clip1, orig1, "the neighbour is untouched");
+    }
+
+    /// A two-finger pinch reaches FLM's span (v0.13.43): FLM shows bars 1–129 at ~14 px/bar
+    /// and zooms in to ~120 px/bar; the playlist's pinch reaches both, and the wider clamp
+    /// [2, 1200] stops it at the ends.
+    #[test]
+    fn pinch_zoom_reaches_the_flm_span() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.project = test_project();
+        app.state.z = vec![Win::Playlist];
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::PlaylistArea);
+        let (x, y) = (r.cx(), r.cy());
+        let bar_w = app.state.playlist_bar_w;
+        let gx = app.pl_grid.map_or(481.0, |g| g.x);
+        let bar = (app.state.playlist_scroll.0 + x - gx) / bar_w;
+        // FLM's widest: bars 1–129 on screen, ~14 px/bar — a wide grid then shows 100+ bars.
+        app.pinch_zoom(14.0 / bar_w, x, y);
+        assert!((app.state.playlist_bar_w - 14.0).abs() < 0.01, "pinch out to FLM's widest: {}", app.state.playlist_bar_w);
+        let grid_w = app.pl_grid().unwrap().w;
+        assert!(grid_w / app.state.playlist_bar_w > 100.0, "100+ bars on screen at the wide end");
+        assert!((app.state.playlist_scroll.0 - (bar * app.state.playlist_bar_w - (x - gx)).max(0.0)).abs() < 0.01, "the bar under the midpoint stays put");
+        // FLM's zoomed-in: ~120 px/bar.
+        app.pinch_zoom(120.0 / 14.0, x, y);
+        assert!((app.state.playlist_bar_w - 120.0).abs() < 0.01, "pinch in to FLM's zoomed-in: {}", app.state.playlist_bar_w);
+        // The clamp stops at the ends.
+        app.pinch_zoom(0.001, x, y);
+        assert_eq!(app.state.playlist_bar_w, pl::BAR_W_MIN, "the wide end stops at the minimum");
+        app.pinch_zoom(10000.0, x, y);
+        assert_eq!(app.state.playlist_bar_w, pl::BAR_W_MAX, "the narrow end stops at the maximum");
+    }
+
+    /// A finger's drag right away on empty grid in Select scrolls — and keeps the selection
+    /// (v0.13.43): the press stays pending until it moves, so the scroll never deselects,
+    /// and the copy's selection survives the drag.
+    #[test]
+    fn playlist_pending_touch_drag_scrolls_without_deselecting() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.playlist.sel, vec![0], "the tap selected the clip");
+        let (sx0, sy0) = (app.scroll_get(Scroll::PlaylistX), app.scroll_get(Scroll::PlaylistY));
+        // Press, then move right away, and check the drag mid-flight before the lift.
+        app.touch_press = true;
+        app.mouse_move(empty.0, empty.1);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::PlPending { .. }))), "a touch press on empty grid stays pending: {:?}", app.drag);
+        app.touch_press = false;
+        app.mouse_move(empty.0 - 100.0, empty.1 - 50.0);
+        assert!(matches!(app.drag, Some(Drag::Scroll { .. })), "an immediate drag scrolls: {:?}", app.drag);
+        assert!(app.scroll_get(Scroll::PlaylistX) > sx0, "dragging left scrolls right");
+        assert!(app.scroll_get(Scroll::PlaylistY) > sy0, "dragging up scrolls down");
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.playlist.sel, vec![0], "the scroll drag keeps the selection");
+        assert!(app.state.playlist.popup.is_none(), "a scroll drag opens no menu");
+    }
+
+    /// A finger's drag after holding the press past MARQUEE_ARM marquees — and the view
+    /// does not move (v0.13.43): the copy gesture selects clips in place, like FLM.
+    #[test]
+    fn playlist_pending_hold_drag_marquees_without_moving_the_view() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let (sx0, sy0) = (app.scroll_get(Scroll::PlaylistX), app.scroll_get(Scroll::PlaylistY));
+        // Press on empty grid left of the clip, hold past MARQUEE_ARM, then drag across it.
+        let (x0, y0) = (g.x_of(bar as f32 * 0.5), g.y_of(0) + g.rows.clip_h(0) / 2.0);
+        let (x1, y1) = (g.x_of(bar as f32 * 2.5), g.y_of(0) + g.rows.clip_h(0) / 2.0);
+        app.touch_press = true;
+        app.mouse_move(x0, y0);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::PlPending { .. }))), "a touch press on empty grid stays pending: {:?}", app.drag);
+        app.touch_press = false;
+        std::thread::sleep(App::MARQUEE_ARM + std::time::Duration::from_millis(50));
+        app.mouse_move(x1, y1);
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::Marquee { .. }))), "a held drag marquees: {:?}", app.drag);
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.playlist.sel, vec![0], "the marquee takes the clip");
+        assert_eq!(app.scroll_get(Scroll::PlaylistX), sx0, "a marquee drag does not scroll");
+        assert_eq!(app.scroll_get(Scroll::PlaylistY), sy0, "a marquee drag does not scroll");
+        assert!(app.state.playlist.popup.is_none(), "a marquee drag opens no menu");
+    }
+
+    /// A tap on empty grid in Select deselects and offers Paste when something is copied
+    /// (v0.13.43): the tap never starts a scroll or wipes the copy — the view stays put.
+    #[test]
+    fn playlist_pending_tap_deselects_and_offers_paste() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        // Select the clip and copy it, so the Paste menu has something to offer.
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.playlist.sel, vec![0], "the tap selected the clip");
+        pl::copy(&mut app.state);
+        assert!(!app.state.playlist.clipboard.is_empty(), "something copied");
+        let scroll0 = app.state.playlist_scroll;
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        assert!(app.state.playlist.sel.is_empty(), "the tap deselects");
+        let popup = app.state.playlist.popup.clone().expect("a tap on empty grid with a clipboard opens the menu");
+        assert!(popup.items.iter().find(|i| i.label == "Paste").map_or(false, |i| i.enabled), "the menu offers Paste");
+        assert_eq!(app.state.playlist_scroll, scroll0, "the tap does not move the view");
+        // Without a clipboard the tap only deselects — no menu.
+        app.state.playlist.popup = None;
+        app.state.playlist.sel = vec![0];
+        app.state.playlist.clipboard.clear();
+        // Repaint after mutating the state directly: the press reads the last frame's
+        // hit list, and the stale one still has the old popup menu over the tap point.
+        frame(&mut app, &mut c, None);
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        assert!(app.state.playlist.sel.is_empty(), "the tap deselects without a clipboard too");
+        assert!(app.state.playlist.popup.is_none(), "no menu without a clipboard");
+        assert_eq!(app.state.playlist_scroll, scroll0, "still no view movement");
+    }
+
+    /// Copy then Paste through the tap menu lands the duplicate where it was tapped
+    /// (v0.13.43): the tap opens the Paste menu at the tapped tick and track, and the
+    /// menu's Paste puts the copied clip there — the view never moves.
+    #[test]
+    fn playlist_tap_copy_paste_places_the_duplicate() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, empty) = playlist_hold_app(&mut c);
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        app.state.playlist.last_clip = None;
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        pl::copy(&mut app.state);
+        let scroll0 = app.state.playlist_scroll;
+        touch_tap(&mut app, &mut c, empty.0, empty.1);
+        let popup = app.state.playlist.popup.clone().expect("the tap opens the Paste menu");
+        let paste = popup.items.iter().find(|i| i.label == "Paste").expect("the menu offers Paste");
+        assert!(paste.enabled, "Paste is enabled with something copied");
+        // The menu's Paste command, run the way the UI runs it.
+        let (tick, track) = match &paste.cmd {
+            pl::Cmd::PasteAt(t, tr) => (*t, *tr),
+            other => panic!("Paste runs PasteAt: {other:?}"),
+        };
+        pl::run(&mut app, pl::Cmd::PasteAt(tick, track));
+        assert_eq!(pl::clips(&app.state).len(), 2, "the duplicate lands");
+        let dup = pl::clips(&app.state)[1];
+        assert_eq!(dup.position, tick, "at the tapped tick");
+        assert_eq!(dup.track, track, "on the tapped track");
+        assert_eq!(app.state.playlist_scroll, scroll0, "the view never moves");
+    }
+
+    /// A tap on a clip in Select opens the action bar and the view stays put (v0.13.43):
+    /// copying starts from a still view, like FLM.
+    #[test]
+    fn playlist_tap_clip_opens_the_bar_without_moving_the_view() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let scroll0 = app.state.playlist_scroll;
+        touch_tap(&mut app, &mut c, on_clip.0, on_clip.1);
+        assert_eq!(app.state.playlist.sel, vec![0], "the tap selects the clip");
+        assert!(app.state.playlist.clip_bar.is_some(), "the action bar opens for the tap");
+        assert_eq!(app.state.playlist_scroll, scroll0, "the tap does not move the view");
+    }
+
+    /// A clip still moves by dragging its body (v0.13.43, user clarification 07:00 WIB):
+    /// the pending fix must not freeze clips — the view stays put while the clip moves.
+    #[test]
+    fn playlist_clip_still_moves_by_dragging_its_body() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, on_clip, _empty) = playlist_hold_app(&mut c);
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let orig = pl::clips(&app.state)[0];
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let scroll0 = app.state.playlist_scroll;
+        touch_drag(&mut app, &mut c, on_clip.0, on_clip.1, on_clip.0 + g.bar_w, on_clip.1);
+        let clip = pl::clips(&app.state)[0];
+        assert!((i64::from(clip.position) - i64::from(orig.position) - i64::from(bar)).abs() <= 2, "the clip moved a bar right: {} -> {}", orig.position, clip.position);
+        assert_eq!(clip.length, orig.length, "the length stays");
+        assert_eq!(app.state.playlist_scroll, scroll0, "the view stays put while the clip moves");
+    }
+
+    /// The mouse still marquees at once on empty grid in Select (v0.13.43): the pending
+    /// is a touch-only shape, the mouse keeps its immediate marquee.
+    #[test]
+    fn playlist_mouse_drag_marquees_at_once() {
+        use crate::playlist as pl;
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let (mut app, _on_clip, _empty) = playlist_hold_app(&mut c);
+        app.state.playlist.tool = pl::PlTool::Select;
+        frame(&mut app, &mut c, None);
+        let g = pl::PGeom::new(&app.state, app.pl_grid().unwrap());
+        let bar = 4 * u32::from(app.state.project.ppq);
+        let (sx0, sy0) = (app.scroll_get(Scroll::PlaylistX), app.scroll_get(Scroll::PlaylistY));
+        let (x0, y0) = (g.x_of(bar as f32 * 0.5), g.y_of(0) + g.rows.clip_h(0) / 2.0);
+        let (x1, y1) = (g.x_of(bar as f32 * 2.5), g.y_of(0) + g.rows.clip_h(0) / 2.0);
+        app.mouse_move(x0, y0);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(pl::PlDrag::Marquee { .. }))), "a mouse press marquees at once: {:?}", app.drag);
+        app.mouse_move(x1, y1);
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        assert_eq!(app.state.playlist.sel, vec![0], "the marquee takes the clip");
+        assert_eq!(app.scroll_get(Scroll::PlaylistX), sx0, "a mouse marquee does not scroll");
+        assert_eq!(app.scroll_get(Scroll::PlaylistY), sy0, "a mouse marquee does not scroll");
     }
 
     /// The stretch pill's size and grab zone (v0.13.38, pure geometry): the pill is 24x18 now

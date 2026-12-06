@@ -45,6 +45,18 @@ pub const TOUCH_EDGE: f32 = 16.0;
 pub const SELECT_EDGE: f32 = 24.0;
 /// Number of tracks (flp playlist.md).
 pub const TRACKS: u16 = 500;
+/// The playlist time zoom (`playlist_bar_w`, px per bar) may range this far (v0.13.43): FLM's
+/// measured span is ~14 px/bar (bars 1–129 on screen) to ~120 px/bar, and the old [4, 600]
+/// already contained it — the wider [2, 1200] gives the wide view unambiguously, with margin,
+/// and lets zoom-in go further for precise handle work. Every zoom path clamps through
+/// [`clamp_bar_w`] so no path can drift out of range.
+pub const BAR_W_MIN: f32 = 2.0;
+pub const BAR_W_MAX: f32 = 1200.0;
+
+/// Clamp a time zoom to [`BAR_W_MIN`]..=[`BAR_W_MAX`] (v0.13.43).
+pub fn clamp_bar_w(z: f32) -> f32 {
+    z.clamp(BAR_W_MIN, BAR_W_MAX)
+}
 
 /// Playlist tools (§3) and their letters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -637,6 +649,10 @@ pub(crate) enum PlTap {
     /// An unmoved tap on empty grid at (tick, track): open the New Clip / Paste menu
     /// there (only when something is copied).
     Empty { tick: u32, track: u16 },
+    /// An unmoved tap on empty grid in Select with nothing copied (v0.13.43): the tap
+    /// only deselects — the pending press never cleared the selection, so the tap arm
+    /// must do it (the Marquee arm relies on the press having cleared it already).
+    Deselect,
 }
 
 /// A Themes tile's menu (Settings > Theme; `App::theme_cmd`): the tile's index in `SettingsUi::themes`.
@@ -1887,7 +1903,7 @@ pub fn load_view(s: &mut State) {
     s.playlist.row_h = (v.row_px() as f32).clamp(ROW_MIN, ROW_MAX);
     let tpp = v.ticks_per_px();
     if tpp.is_finite() && tpp > 0.0 {
-        s.playlist_bar_w = (f64::from(bar(s)) / tpp).clamp(4.0, 600.0) as f32;
+        s.playlist_bar_w = clamp_bar_w((f64::from(bar(s)) / tpp) as f32);
         let left = v.left();
         let tpp = f64::from(bar(s)) / f64::from(s.playlist_bar_w);
         s.playlist_scroll.0 = if left.is_finite() { (left / tpp).max(0.0) as f32 } else { 0.0 };
@@ -3275,6 +3291,12 @@ pub enum PlDrag {
     /// Paint tool (else Draw, which moves the clip once placed). `track` / `start` are
     /// the press's track and snapped tick; (`x0`, `y0`) the press point.
     PaintPending { track: u16, start: u32, x0: f32, y0: f32, paint: bool },
+    /// A touch press on empty grid in Select that has not moved yet (v0.13.43, mirroring the piano
+    /// roll's `PianoPending` from v0.13.41): the press commits to a scroll when the finger moves
+    /// right away, or to a marquee when it first holds still ~200 ms (`MARQUEE_ARM`) — so a
+    /// copy gesture no longer starts a scroll, and a wobbly paste-tap no longer wipes the
+    /// selection. `base` is the selection the marquee keeps (Ctrl) or clears (plain press).
+    PlPending { x0: f32, y0: f32, at: std::time::Instant, base: Vec<usize> },
     ResizeL { x0: f32, orig: Vec<(usize, Clip)> },
     ResizeR { x0: f32, orig: Vec<(usize, Clip)> },
     /// The stretch handle's drag (v0.13.22): the ↔ button at the bottom-right
@@ -3503,13 +3525,28 @@ pub fn stretch_handle_hit_rect(r: &Rect, select: bool) -> Option<Rect> {
 /// The right loop pill's rect, as `paint_resize_handles` paints it (v0.13.38): the press handler gives
 /// a press on the pill itself to the loop resize, never to the stretch handle — the stretch zone reaches
 /// into the clip and used to steal the loop pill on short rows. `None` when the clip holds no handles
-/// (the same early return as the paint).
+/// (the same early return as the paint). The pill sits OUTSIDE the clip, in the empty grid (v0.13.43,
+/// FLM-style): a pill inside the clip covered the waveform, and the user asked for it to live outside.
+/// The left pill stays inside — its outside would collide with the previous clip and the grid's left edge.
 pub fn loop_handle_rect(r: &Rect) -> Option<Rect> {
     if r.w < 40.0 || r.h < 14.0 {
         return None;
     }
     let h = 30.0f32.min(r.h - 8.0);
-    Some(Rect::new(r.right() - 13.0, r.cy() - h / 2.0, 12.0, h))
+    Some(Rect::new(r.right() + 1.0, r.cy() - h / 2.0, 12.0, h))
+}
+
+/// The loop pill's clip: the one selected clip, when the press lands on its outside pill.
+/// The pill sits outside the clip's own rect (v0.13.43), so `clip_at` misses it and the
+/// neighbour clip starting right at the end would steal the press — the caller tries this
+/// before `clip_at`, so the visible pill always wins.
+fn loop_handle_hit(s: &State, g: &PGeom, x: f32, y: f32) -> Option<usize> {
+    let [i] = s.playlist.sel.as_slice() else {
+        return None;
+    };
+    let c = clips(s).get(*i)?;
+    let r = g.clip_rect(c);
+    loop_handle_rect(&r).filter(|lr| lr.contains(x, y)).map(|_| *i)
 }
 
 /// The stretch handle's clip: the one selected audio clip, when the press
@@ -3551,7 +3588,11 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     let g = PGeom::new(s, grid);
     let track = g.track_at(y);
     let tick = g.tick_at(x).max(0.0);
-    let hit = clip_at(s, &g, x, y).or_else(|| stretch_handle_hit(s, &g, x, y));
+    // The loop pill sits outside the clip (v0.13.43), so it is tried before `clip_at` — otherwise
+    // the neighbour clip starting right at the end would steal the press on the visible pill.
+    let hit = loop_handle_hit(s, &g, x, y)
+        .or_else(|| clip_at(s, &g, x, y))
+        .or_else(|| stretch_handle_hit(s, &g, x, y));
     let tool = s.playlist.tool;
     let alt = app.alt;
     // A finger grabs a clip's edge from further in than a mouse does (the
@@ -3802,11 +3843,14 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
             app.play_song_from(t);
         }
         PlTool::Select if hit.is_none() => {
-            // A finger's drag on empty grid with nothing selected scrolls the view
-            // (v0.13.31 — the scroll bars are gone, so the finger scrolls instead); with a
-            // selection, or the mouse, it marquees as before.
-            if app.touch_press && s.playlist.sel.is_empty() {
-                app.start_scroll_drag(&[crate::app::Scroll::PlaylistX, crate::app::Scroll::PlaylistY]);
+            // A finger's press on empty grid stays pending (v0.13.43, mirroring the piano roll's
+            // `PianoPending` from v0.13.41): a drag right away scrolls the view, a hold-then-drag
+            // marquees — so a copy gesture no longer starts a scroll, and a wobbly paste-tap no
+            // longer wipes the selection. The selection is left alone until the pending commits
+            // (the mouse marquees at once, as before).
+            if app.touch_press {
+                let base = if app.ctrl { s.playlist.sel.clone() } else { Vec::new() };
+                app.drag = Some(Drag::Pl(PlDrag::PlPending { x0: x, y0: y, at: std::time::Instant::now(), base }));
             } else {
                 s.playlist.sel.clear();
                 app.drag = Some(Drag::Pl(PlDrag::Marquee { x0: x, y0: y, base: Vec::new() }));
@@ -4234,6 +4278,11 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
                 app.state.piano.dirty = true;
             }
         }
+        PlDrag::PlPending { .. } => {
+            // Not a drag yet: the finger has not travelled past the touch slop, so
+            // nothing happens — the commit in `mouse_move` turns it into a scroll or
+            // a marquee once it does.
+        }
     }
     match (moved, before) {
         (Some(idx), Some(mut dirty)) => {
@@ -4328,6 +4377,10 @@ pub fn drag_end(app: &mut App, d: PlDrag, grid: Rect) {
             // A tap on empty grid: the press never placed a clip, so there is nothing
             // to settle and no undo step.
         }
+        PlDrag::PlPending { .. } => {
+            // A tap on empty grid in Select: the press never committed to a scroll or a
+            // marquee, so there is nothing to settle and no undo step.
+        }
         _ => {}
     }
     let _ = g;
@@ -4343,11 +4396,11 @@ fn zoom_to(app: &mut App, grid: Rect, x0: f32, y0: f32) {
     let bar = (g.ppq * 4) as f32;
     if (x1 - x0).abs() < 4.0 {
         let t = g.tick_at(x1);
-        s.playlist_bar_w = (s.playlist_bar_w * 2.0).min(600.0);
+        s.playlist_bar_w = clamp_bar_w(s.playlist_bar_w * 2.0);
         s.playlist_scroll.0 = (t / bar * s.playlist_bar_w - (x1 - grid.x)).max(0.0);
     } else {
         let (t0, t1) = (g.tick_at(x0.min(x1)).max(0.0), g.tick_at(x0.max(x1)).max(0.0));
-        s.playlist_bar_w = (grid.w / ((t1 - t0).max(1.0) / bar)).clamp(4.0, 600.0);
+        s.playlist_bar_w = clamp_bar_w(grid.w / ((t1 - t0).max(1.0) / bar));
         s.playlist_scroll.0 = t0 / bar * s.playlist_bar_w;
         s.playlist_scroll.1 = (s.playlist_scroll.1 + y0.min(y1) - grid.y).max(0.0);
     }
