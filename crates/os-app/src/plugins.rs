@@ -369,6 +369,7 @@ pub fn builtin() -> Vec<Available> {
     static SLICEX: OnceLock<Option<Arc<os_clap::Library>>> = OnceLock::new();
     static WAVETABLE: OnceLock<Option<Arc<os_clap::Library>>> = OnceLock::new();
     static SOUNDFONT: OnceLock<Option<Arc<os_clap::Library>>> = OnceLock::new();
+    static HARMOR: OnceLock<Option<Arc<os_clap::Library>>> = OnceLock::new();
     let mut v = linked(&LIB, &lemon_sampler::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, LEMON_SAMPLER);
     v.extend(linked(&OSC3, &lemon_3x_osc::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, crate::osc3::LEMON_TRIO));
     v.extend(linked(&CITRUS, &citrus::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, crate::citrus::CITRUS));
@@ -395,6 +396,8 @@ pub fn builtin() -> Vec<Available> {
     v.extend(linked(&SFXR, &mango_sfxr::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, "Mango Sfxr"));
     // Mango Wavetable, from battlemountain2's fork (spec: docs/lemon-wavetable.md).
     v.extend(linked(&WAVETABLE, &lemon_wavetable::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, MANGO_WAVETABLE));
+    // Mango Harmor, the additive synthesizer with vocal resynthesis (a recreation of FL's Harmor).
+    v.extend(linked(&HARMOR, &mango_harmor::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, MANGO_HARMOR));
     v.extend(linked(&SOUNDFONT, &mango_soundfont::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, MANGO_SOUNDFONT));
     // The chanting monk (a port of MonkSynth, MIT; the third-party notices carry its notice).
     v.extend(linked(&MONK, &mango_monk::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void, MANGO_MONK));
@@ -1718,6 +1721,8 @@ pub fn retired_count() -> usize {
 pub const LEMON_SAMPLER: &str = "Mango Sampler";
 /// Name of Mango Studio's wavetable synth, from battlemountain2's fork.
 pub const MANGO_WAVETABLE: &str = "Mango Wavetable";
+/// Name of Mango Harmor, the additive synthesizer with vocal resynthesis (a recreation of FL's Harmor).
+pub const MANGO_HARMOR: &str = "Mango Harmor";
 pub const MANGO_SOUNDFONT: &str = "Mango Font";
 /// Name of Mango Vocoder, a band vocoder (a recreation of FL's Vocodex; spec: plugins/lemon-vocoder.md).
 pub const MANGO_VOCODER: &str = "Mango Vocoder";
@@ -3511,7 +3516,7 @@ mod tests {
     /// audio/channel-voices.md): a note tuned an octave up sounds twice as high, and back at 0 as it started.
     #[test]
     fn builtin_synths_follow_the_hosts_tuning() {
-        for name in [crate::osc3::LEMON_TRIO, crate::citrus::CITRUS] {
+        for name in [crate::osc3::LEMON_TRIO, crate::citrus::CITRUS, crate::plugins::MANGO_HARMOR] {
             let mut pl = Plugins { available: builtin(), scale: 1.0, rate: 48000, ..Plugins::default() };
             let index = pl.index_of(name).unwrap();
             pl.create_with(0, index, None).unwrap();

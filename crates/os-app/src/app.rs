@@ -18783,6 +18783,27 @@ mod tests {
         assert_eq!(back, ch);
     }
 
+    /// Mango Harmor is in the built-in list, opens on a channel and sounds: its default preset (Deep Bass)
+    /// played at C5 through the host.
+    #[test]
+    fn mango_harmor_is_listed_and_sounds() {
+        let mut pl = crate::plugins::Plugins::default();
+        pl.available = crate::plugins::builtin();
+        let index = pl.index_of(crate::plugins::MANGO_HARMOR).expect("Mango Harmor in builtin()");
+        pl.create_with(0, index, None).unwrap();
+        use os_engine::SharedInstrument;
+        let inst = pl.hosted[&0].plugin.clone() as SharedInstrument;
+        let mut i = inst.lock().unwrap();
+        i.note_on(0, 48, 0.8);
+        let mut peak = 0.0f32;
+        for _ in 0..50 {
+            let (mut l, mut r) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+            i.process(48000, &mut l, &mut r);
+            peak = l.iter().fold(peak, |m, v| m.max(v.abs()));
+        }
+        assert!(peak > 0.01, "Mango Harmor sounds (peak {peak})");
+    }
+
     /// Loop points are frames of the sample file and Lemon Sampler's loop knobs fractions of its last frame's index
     /// (2000 for this 2001-frame file; spec: plugins/lemon-sampler.md §7): FL's values for the sample's ends show the
     /// whole sample, stored points come back while the knobs are untouched, and a moved knob stores its frame.
