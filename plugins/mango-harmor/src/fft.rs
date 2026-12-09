@@ -1,7 +1,7 @@
 // Copyright (C) 2026 battlemountain2
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
-//
+
 // Fast Fourier Transform (radix-2 Cooley-Tukey), copied from Mango Wavetable
 // (plugins/lemon-wavetable/src/fft.rs) for the additive wavetable build and the
 // vocal analysis. Only fft/ifft are used here.
