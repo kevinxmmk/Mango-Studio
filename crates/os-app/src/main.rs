@@ -20,6 +20,7 @@ mod rolling;
 mod auto_tools;
 mod autoscroll;
 mod backup;
+mod background;
 #[cfg(test)]
 mod audio_bench;
 #[cfg(test)]

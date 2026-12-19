@@ -5772,6 +5772,8 @@ impl App {
             SAct::Close => st.open = false,
             // The program settings declared in `crate::prefs`.
             SAct::Combo(views::settings::DEFAULT_TEMPLATE, x, y) => return self.template_menu(x, y),
+            // Theme ▸ Background: the Backgrounds folder's pictures (`crate::background`).
+            SAct::Combo(views::settings::BACKGROUND_PICTURE, x, y) => return self.background_menu(x, y),
             SAct::Combo(crate::data_folder::COMBO, x, y) => return self.data_folder_menu(x, y),
             // The rolling sampler's wave colour: its own menu (Theme, or the colour picker).
             SAct::Combo(views::settings::WAVE_COLOUR, x, y) => return self.wave_colour_menu(x, y),

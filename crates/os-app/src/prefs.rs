@@ -630,8 +630,12 @@ pub const SMOOTHING: Slider = Slider { key: "smoothing", label: "Smoothing", max
 /// nearest zero crossing so a clip that starts mid-waveform does not click (issue #82).
 pub const ROLLING_FADE: Slider = Slider { key: "rolling_fade", label: "Fade in/out", max: 10, default: 3, step: 1, unit: "ms" };
 
+/// Theme ▸ Background: how far the chosen background picture is dimmed toward the workspace colour, 0 % (as it
+/// is) to 100 % (the plain colour), so the panels stay readable over a bright picture (`crate::background`).
+pub const BACKGROUND_DIM: Slider = Slider { key: "background_dim", label: "Background dim", max: 100, default: 45, step: 5, unit: "%" };
+
 /// The declared sliders.
-pub const SLIDERS: &[&Slider] = &[&SMOOTHING, &VERTICAL_SCROLLING_SPEED, &HORIZONTAL_SCROLLING_SPEED, &ROLLING_FADE];
+pub const SLIDERS: &[&Slider] = &[&SMOOTHING, &VERTICAL_SCROLLING_SPEED, &HORIZONTAL_SCROLLING_SPEED, &ROLLING_FADE, &BACKGROUND_DIM];
 
 /// Audio ▸ Mixer: the insert track the browser's previews enter the mixer at; 0, shown "---", plays them straight into
 /// the master (`crate::preview_track`). The wheel offers the open project's insert tracks (`App::settings_number`), up

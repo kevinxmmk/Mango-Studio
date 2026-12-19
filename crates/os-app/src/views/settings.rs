@@ -352,7 +352,10 @@ fn live(key: &str) -> bool {
 }
 
 /// The combos that work (they open a menu of choices, `App::audio_menu`).
-pub const LIVE_COMBOS: [&str; 6] = [OUTPUT_DEVICE, INPUT_DEVICE, MODE, SAMPLE_RATE, BUFFER_LENGTH, ANIMATIONS];
+pub const LIVE_COMBOS: [&str; 7] = [OUTPUT_DEVICE, INPUT_DEVICE, MODE, SAMPLE_RATE, BUFFER_LENGTH, ANIMATIONS, BACKGROUND_PICTURE];
+/// Theme ▸ Background: the workspace background picture, picked from the user folder's
+/// `Backgrounds` folder (`crate::background`); its menu is `App::background_menu`.
+pub const BACKGROUND_PICTURE: &str = "Background picture";
 /// Recording ▸ Precount: the count-in's length menu (the same one the Recording precount button's right-click opens,
 /// `App::record_option_menu`).
 pub const PRECOUNT_DURATION: &str = "Precount duration";
@@ -989,6 +992,16 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
             .chain([
                 gf("Adjustments", false, vec![ThemeKnobs]),
                 g("Options", vec![Check(NOTE_COLORS_CHECK, s.fl_theme().override_clips)]),
+                // The workspace background picture (`crate::background`): the combo picks one
+                // of the Backgrounds folder's pictures (or none), the slider dims it.
+                g(
+                    "Background",
+                    vec![
+                        combo(crate::background::chosen().as_deref().unwrap_or("None"), 280.0, BACKGROUND_PICTURE),
+                        Slider("Background dim", 0.45),
+                        Text("PNG or JPG pictures in the Backgrounds folder.".into(), true),
+                    ],
+                ),
                 g(
                     "",
                     vec![Buttons(vec![("Load theme...", 110.0), ("Reset", 64.0), (SAVE_PRESET, 100.0), (THEME_UNDO, 64.0), (THEME_REDO, 64.0)])],

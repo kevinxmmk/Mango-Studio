@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! The workspace picture of a `.flstheme` (`BackPicFilename` while `BackMode` shows a picture, `Palette::wallpaper`):
-//! read from disk when a theme names one and drawn over the workspace colour, behind the windows.
+//! The workspace picture: the one the user picked (Settings > Theme ▸ Background,
+//! `crate::background`), else a `.flstheme`'s (`BackPicFilename` while `BackMode` shows a
+//! picture, `Palette::wallpaper`). Read from disk and drawn over the workspace colour, behind
+//! the windows; the user's is dimmed toward that colour by the Background dim slider.
 // spec: ui/flstheme.md §1, §3
 //
 // Lemon Studio choices (the spec gives the keys, not the drawing): the picture covers the workspace right of the
@@ -23,8 +25,16 @@ use crate::app::Ui;
 /// The theme keys that name files (spec §1).
 const FILE_KEYS: [&str; 2] = ["BackPicFilename", "BackHTMLFileName"];
 
-/// Pictures larger than this on either side are not read.
+/// Pictures larger than this on either side are not read (a theme's).
 const MAX_SIDE: usize = 8192;
+/// The user's background picture is held to less: a phone photo past this on either side is
+/// not read, so decoding one cannot take the memory a 50-megapixel picture would.
+const USER_MAX_SIDE: usize = 6144;
+/// A picture file larger than this is not read at all.
+const MAX_BYTES: u64 = 48 * 1024 * 1024;
+/// The picture kept decoded is shrunk to fit this box (its proportions kept): the workspace
+/// it covers is no larger, and a phone does not hold a full-size photo for it.
+const HELD_MAX: usize = 2560;
 
 /// A decoded picture: width, height and `0x00RRGGBB` pixels.
 type Image = (usize, usize, Vec<u32>);
@@ -54,14 +64,17 @@ pub fn absolute_names(text: &str, dir: &Path) -> String {
 }
 
 /// A PNG or JPEG file's picture; `None` for another format, a file that is missing or does not decode, or one larger
-/// than `MAX_SIDE`.
-pub fn read(path: &Path) -> Option<Image> {
-    decode(&std::fs::read(path).ok()?)
+/// than `max_side` on either side or `MAX_BYTES` on disk.
+fn read_capped(path: &Path, max_side: usize) -> Option<Image> {
+    if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    decode_capped(&std::fs::read(path).ok()?, max_side)
 }
 
-/// `read` on the file's bytes.
-pub fn decode(bytes: &[u8]) -> Option<Image> {
-    let fits = |w: usize, h: usize| w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE;
+/// `read_capped` on the file's bytes.
+fn decode_capped(bytes: &[u8], max_side: usize) -> Option<Image> {
+    let fits = |w: usize, h: usize| w > 0 && h > 0 && w <= max_side && h <= max_side;
     if bytes.len() > 24 && bytes.starts_with(b"\x89PNG") {
         // The IHDR chunk's width and height come first, big-endian.
         let side = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
@@ -109,8 +122,19 @@ pub fn cover(w: usize, h: usize, px: &[u32], dw: usize, dh: usize) -> Vec<u32> {
     os_ui::resample(cw, ch, &cut, dw, dh)
 }
 
-/// The picture last asked for: the theme's name for it, the picture (`None`: not readable) and its copy scaled to the
-/// size it was last drawn at.
+/// `image` shrunk to fit `HELD_MAX` on either side, its proportions kept; one that already
+/// fits is itself.
+fn shrink(image: Image) -> Image {
+    let (w, h, px) = image;
+    if w <= HELD_MAX && h <= HELD_MAX {
+        return (w, h, px);
+    }
+    let (dw, dh) = if w >= h { (HELD_MAX, (h * HELD_MAX / w).max(1)) } else { ((w * HELD_MAX / h).max(1), HELD_MAX) };
+    (dw, dh, os_ui::resample(w, h, &px, dw, dh))
+}
+
+/// The picture last asked for: its key (the theme's name for it, or the user's choice), the picture (`None`: not
+/// readable) and its copy scaled to the size it was last drawn at.
 struct Held {
     name: String,
     image: Option<Image>,
@@ -126,18 +150,32 @@ pub fn forget() {
     HELD.with(|h| *h.borrow_mut() = None);
 }
 
-/// Draws the applied theme's picture over `work` (the workspace right of the browser), covering it. False when the
-/// theme has none or it cannot be read: the plain colour shows.
+/// Draws the workspace picture over `work` (the workspace right of the browser), covering
+/// it: the user's chosen background (`crate::background`, dimmed toward the workspace
+/// colour), else the applied theme's. False when there is none or it cannot be read: the
+/// plain colour shows.
 pub fn paint(ui: &mut Ui, work: Rect) -> bool {
-    let Some(name) = ui.t.wallpaper.as_deref() else { return false };
+    // The user's choice wins over the theme's picture; one that cannot be read leaves the
+    // plain colour rather than falling back to the theme's.
+    let (key, path, max_side, dim) = match crate::background::chosen() {
+        Some(name) => {
+            let Some(path) = crate::background::chosen_path() else { return false };
+            (format!("background:{name}"), path, USER_MAX_SIDE, crate::background::dim())
+        }
+        None => {
+            let Some(name) = ui.t.wallpaper.as_deref() else { return false };
+            // A name still relative is the user folder's, where `current.flstheme` is.
+            (name.to_string(), resolve(name, crate::app::theme_dir().as_deref()), MAX_SIDE, 0)
+        }
+    };
     let k = ui.c.scale;
     let (dw, dh) = ((work.w * k).round().max(1.0) as usize, (work.h * k).round().max(1.0) as usize);
-    HELD.with(|held| {
+    let painted = HELD.with(|held| {
         let mut held = held.borrow_mut();
-        if held.as_ref().is_none_or(|h| h.name != name) {
-            // Read once per name (a name still relative is the user folder's, where `current.flstheme` is).
-            let image = read(&resolve(name, crate::app::theme_dir().as_deref()));
-            *held = Some(Held { name: name.to_string(), image, scaled: None });
+        if held.as_ref().is_none_or(|h| h.name != key) {
+            // Read once per picture, and kept shrunk (`shrink`).
+            let image = read_capped(&path, max_side).map(shrink);
+            *held = Some(Held { name: key, image, scaled: None });
         }
         let h = held.as_mut().expect("just set");
         let Some((w, ht, px)) = &h.image else { return false };
@@ -147,7 +185,14 @@ pub fn paint(ui: &mut Ui, work: Rect) -> bool {
         let (sw, sh, spx) = h.scaled.as_ref().expect("just set");
         ui.c.image(work, *sw, *sh, spx);
         true
-    })
+    });
+    // The dim is a wash of the workspace colour over the picture, so moving the slider
+    // never rescales it.
+    let alpha = crate::background::dim_alpha(dim);
+    if painted && alpha > 0 {
+        ui.c.fill_rect(work, ui.t.workspace.with_alpha(alpha));
+    }
+    painted
 }
 
 #[cfg(test)]
@@ -176,16 +221,43 @@ mod tests {
     fn png_and_jpeg_pictures_decode() {
         let mut pm = tiny_skia::Pixmap::new(3, 2).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(0x10, 0x80, 0xf0, 0xff));
-        let (w, h, px) = decode(&pm.encode_png().unwrap()).expect("png");
+        let (w, h, px) = decode_capped(&pm.encode_png().unwrap(), MAX_SIDE).expect("png");
         assert_eq!((w, h), (3, 2));
         assert!(px.iter().all(|&p| p == 0x1080f0));
-        let (w, h, px) = decode(JPEG_RED_8X8).expect("jpeg");
+        let (w, h, px) = decode_capped(JPEG_RED_8X8, MAX_SIDE).expect("jpeg");
         assert_eq!((w, h, px.len()), (8, 8, 64));
         let near = |p: u32| ((p >> 16) & 0xff) > 0xe0 && ((p >> 8) & 0xff) < 0x20 && (p & 0xff) < 0x20;
         assert!(px.iter().all(|&p| near(p)), "{:06x}", px[0]);
-        assert!(decode(b"GIF89a....").is_none());
-        assert!(decode(&JPEG_RED_8X8[..40]).is_none(), "a cut file");
-        assert!(read(Path::new("/no/such/picture.png")).is_none());
+        assert!(decode_capped(b"GIF89a....", MAX_SIDE).is_none());
+        assert!(decode_capped(&JPEG_RED_8X8[..40], MAX_SIDE).is_none(), "a cut file");
+        assert!(read_capped(Path::new("/no/such/picture.png"), MAX_SIDE).is_none());
+    }
+
+    /// A picture past the side cap is not read, whichever format says so in its header; one
+    /// at the cap is.
+    #[test]
+    fn a_picture_past_the_side_cap_is_not_read() {
+        assert!(decode_capped(JPEG_RED_8X8, 8).is_some(), "at the cap");
+        assert!(decode_capped(JPEG_RED_8X8, 7).is_none(), "past it");
+        // A PNG header naming a huge picture: refused on the header, before any decoding.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&7000u32.to_be_bytes());
+        png.extend_from_slice(&100u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        assert!(decode_capped(&png, USER_MAX_SIDE).is_none(), "7000 wide is past the user's cap");
+    }
+
+    /// The picture kept decoded fits the held box with its proportions kept; a small one is
+    /// itself.
+    #[test]
+    fn the_held_picture_is_shrunk_to_fit() {
+        let (w, h, px) = shrink((5120, 2880, vec![7; 5120 * 2880]));
+        assert_eq!((w, h, px.len()), (HELD_MAX, 1440, HELD_MAX * 1440));
+        let (w, h, _) = shrink((1000, 4000, vec![7; 1000 * 4000]));
+        assert_eq!((w, h), (640, HELD_MAX));
+        assert_eq!(shrink((736, 414, vec![7; 736 * 414])).0, 736, "already fits");
     }
 
     /// Cover keeps the picture's proportions: a wide picture loses its sides, a tall one its top and bottom.
