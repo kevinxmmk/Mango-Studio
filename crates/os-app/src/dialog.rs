@@ -64,6 +64,8 @@ pub enum Then {
     ExportFolder,
     OpenProject,
     LoadTheme,
+    /// Theme ▸ Background ▸ Choose picture...: the picture file (`App::background_chosen`).
+    BackgroundPicture,
     /// The Arpeggiate dialog's folder button (spec: ui/piano-arpeggiate.md §1).
     ArpPattern,
     /// The Quantize dialog's folder button (spec: ui/piano-quantize.md §1).

@@ -332,6 +332,7 @@ pub const LIVE: &[&str] = &[
     "Find new plugins",
     "Rescan all",
     "Load theme...",
+    crate::background::CHOOSE,
     "Reset",
     ASSOCIATE_CHECK,
     SHOW_ASIO_PANEL,
@@ -992,16 +993,19 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
             .chain([
                 gf("Adjustments", false, vec![ThemeKnobs]),
                 g("Options", vec![Check(NOTE_COLORS_CHECK, s.fl_theme().override_clips)]),
-                // The workspace background picture (`crate::background`): the combo picks one
-                // of the Backgrounds folder's pictures (or none), the slider dims it.
-                g(
-                    "Background",
-                    vec![
+                // The workspace background picture (`crate::background`): Choose picture...
+                // takes a PNG/JPEG from any folder in, the combo picks one of the
+                // Backgrounds folders' pictures (or none), the slider dims it, and the
+                // hint says how many were found and where they are read from.
+                g("Background", {
+                    let mut rows = vec![
+                        Buttons(vec![(crate::background::CHOOSE, 150.0)]),
                         combo(crate::background::chosen().as_deref().unwrap_or("None"), 280.0, BACKGROUND_PICTURE),
                         Slider("Background dim", 0.45),
-                        Text("PNG or JPG pictures in the Backgrounds folder.".into(), true),
-                    ],
-                ),
+                    ];
+                    rows.extend(crate::background::hint_lines().into_iter().map(|line| Text(line, true)));
+                    rows
+                }),
                 g(
                     "",
                     vec![Buttons(vec![("Load theme...", 110.0), ("Reset", 64.0), (SAVE_PRESET, 100.0), (THEME_UNDO, 64.0), (THEME_REDO, 64.0)])],

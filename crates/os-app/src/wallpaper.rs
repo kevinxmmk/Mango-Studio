@@ -65,6 +65,14 @@ pub fn absolute_names(text: &str, dir: &Path) -> String {
 
 /// A PNG or JPEG file's picture; `None` for another format, a file that is missing or does not decode, or one larger
 /// than `max_side` on either side or `MAX_BYTES` on disk.
+/// Whether the user's background picture at `path` is one the painter will read: a PNG
+/// or JPEG within the user's caps (48 MB, 6144 px a side). "Choose picture..."
+/// (`crate::background`) asks before taking a file in, so a refusal is said at the pick
+/// instead of the picture silently leaving the plain colour.
+pub(crate) fn readable_user_picture(path: &Path) -> bool {
+    read_capped(path, USER_MAX_SIDE).is_some()
+}
+
 fn read_capped(path: &Path, max_side: usize) -> Option<Image> {
     if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
         return None;
@@ -158,9 +166,11 @@ pub fn paint(ui: &mut Ui, work: Rect) -> bool {
     // The user's choice wins over the theme's picture; one that cannot be read leaves the
     // plain colour rather than falling back to the theme's.
     let (key, path, max_side, dim) = match crate::background::chosen() {
-        Some(name) => {
+        Some(_) => {
             let Some(path) = crate::background::chosen_path() else { return false };
-            (format!("background:{name}"), path, USER_MAX_SIDE, crate::background::dim())
+            // Keyed by the file, not only the name: the same name can sit in both
+            // Backgrounds folders, and the copy resolved can change under it.
+            (format!("background:{}", path.display()), path, USER_MAX_SIDE, crate::background::dim())
         }
         None => {
             let Some(name) = ui.t.wallpaper.as_deref() else { return false };

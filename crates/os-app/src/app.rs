@@ -2289,6 +2289,11 @@ impl App {
                     self.load_theme_file(&p);
                 }
             }
+            Then::BackgroundPicture => {
+                if let Some(p) = file {
+                    self.background_chosen(p);
+                }
+            }
             Then::ArpPattern => {
                 if let Some(p) = file {
                     self.arp_command(crate::arpeggiate::ACmd::Pattern(Some(p)));
@@ -5329,9 +5334,10 @@ impl App {
 
     /// Open the settings window on `tab` (spec: ui/settings.md §1); reads the output devices and theme files.
     pub fn open_settings(&mut self, tab: usize) {
-        // The Backgrounds folder is there to drop pictures into (Theme ▸ Background),
-        // even when this run's startup did not make it.
-        crate::background::ensure_folder();
+        // The Backgrounds folders are there to drop pictures into (Theme ▸ Background),
+        // even when this run's startup did not make them, and the listing is re-read:
+        // a picture copied in while the app ran is on offer without a restart.
+        crate::background::refresh();
         let st = &mut self.state.settings;
         if st.tab != tab {
             st.scroll = 0.0;
@@ -5901,6 +5907,7 @@ impl App {
                 }
             }
             SAct::Button("Load theme...") => self.theme_dialog(),
+            SAct::Button(crate::background::CHOOSE) => self.background_dialog(),
             SAct::Button(views::settings::SHOW_ASIO_PANEL) => self.transport.asio_panel(),
             SAct::Button("Manage plugins") => self.open_settings(views::settings::PLUGINS),
             SAct::Button("Manage messages") => return self.messages_menu(),
