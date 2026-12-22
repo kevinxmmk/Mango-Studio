@@ -29,12 +29,20 @@ pub fn folder() -> Option<PathBuf> {
 }
 
 /// Makes the `Backgrounds` folder when missing, so there is somewhere to drop pictures into
-/// (at startup, and before the menu lists them). Best effort: a folder that cannot be made
-/// just lists nothing.
+/// (at every startup, when the settings window opens, and before the menu lists them). Best
+/// effort: a folder that cannot be made just lists nothing, and says so in the log — the
+/// user's folder had none on 2026-12-22 and nothing said why.
 pub fn ensure_folder() {
     if let Some(dir) = folder() {
-        let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = ensure_folder_in(&dir) {
+            eprintln!("[background] the Backgrounds folder was not made: {e}");
+        }
     }
+}
+
+/// Makes `dir` (and its parents) when missing.
+fn ensure_folder_in(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// Whether `name` is a picture file this reads: PNG or JPEG, by extension.
@@ -179,6 +187,18 @@ mod tests {
             assert_eq!(chosen(), None, "{bad:?} is not a plain name");
         }
         prefs::set_text(KEY, kept.as_deref().unwrap_or(""));
+    }
+
+    /// The folder is made when missing (parents too) and left alone when it is there.
+    #[test]
+    fn the_folder_is_made_when_missing() {
+        let dir = temp("ensure");
+        let nested = dir.join("Mango Studio").join(FOLDER);
+        ensure_folder_in(&nested).unwrap();
+        assert!(nested.is_dir());
+        ensure_folder_in(&nested).unwrap();
+        assert!(nested.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The dim slider's ends and middle as overlay alpha.

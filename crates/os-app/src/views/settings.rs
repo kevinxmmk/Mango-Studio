@@ -23,7 +23,7 @@ use crate::plugin_db::{self as db, Col, Prefer};
 /// What a click in the settings window does (`Action::Settings`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SAct {
-    /// The window body (swallows clicks, wheel scrolls the page).
+    /// The window body (swallows clicks; the wheel and a touch drag scroll the page).
     Body,
     Close,
     Tab(usize),
@@ -1177,6 +1177,18 @@ pub fn page_h(s: &State) -> f32 {
     rect(s).h - TABS_B - 4.0
 }
 
+/// The page's visible area under the tabs, where its groups are painted and a touch
+/// drag scrolls them (`App::settings_touch_scroll`).
+pub fn page_area(s: &State) -> Rect {
+    let r = rect(s);
+    Rect::new(r.x + 1.0, r.y + TABS_B + 1.0, r.w - 2.0, r.h - TABS_B - 3.0)
+}
+
+/// How far the current page can scroll: its content past the visible height.
+pub fn max_scroll(s: &State) -> f32 {
+    (content_h(s) - page_h(s)).max(0.0)
+}
+
 pub fn paint(ui: &mut Ui, s: &State) {
     let st = &s.settings;
     let r = rect(s);
@@ -1243,7 +1255,7 @@ pub fn paint(ui: &mut Ui, s: &State) {
     }
     ui.c.fill_rect(Rect::new(r.x + 1.0, r.y + TABS_B, r.w - 2.0, 1.0), t.s(0x1c1e21));
     // Page.
-    let area = Rect::new(r.x + 1.0, r.y + TABS_B + 1.0, r.w - 2.0, r.h - TABS_B - 3.0);
+    let area = page_area(s);
     let total = content_h(s);
     let scroll = st.scroll.min((total - area.h).max(0.0)).max(0.0);
     ui.c.push_clip(area);

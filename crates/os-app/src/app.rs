@@ -943,6 +943,15 @@ pub enum Drag {
     /// press started on (None when the press was on the list's background): leaving the list turns the scroll
     /// back into that row's drag, whose target is outside the browser.
     BrowserScroll { y0: f32, scroll0: f32, item: Option<views::browser::Item>, label: String, m0: (f32, f32) },
+    /// A touch press on the settings page, not committed yet (v0.13.47): a mostly vertical
+    /// drag past the touch slop scrolls the page — or the plugin table, when the press was
+    /// on it (`table`) — and a tap runs the pressed control on the release (`pending`), as
+    /// its press would have. The page scrolled by wheel and scroll bar only, so on the
+    /// phone its lower groups were unreachable (Theme ▸ Background, the user's "gabisa di
+    /// scroll", 2026-12-22). `scroll0` is the page scroll (or the table's top row in
+    /// pixels) when the finger came down; `pending` goes once the drag is a scroll or
+    /// wanders sideways past the slop, so a scroll never fires the control it started on.
+    SettingsPending { x0: f32, y0: f32, scroll0: f32, table: bool, pending: Option<Action>, scrolling: bool },
     /// A press on a track's equaliser graph `g`: band `band` follows the cursor.
     EqGraph { track: u16, band: u8, g: Rect },
     /// A note block in the pitch corrector's grid, held: its target pitch follows the finger (`y0` the press y,
@@ -5320,6 +5329,9 @@ impl App {
 
     /// Open the settings window on `tab` (spec: ui/settings.md §1); reads the output devices and theme files.
     pub fn open_settings(&mut self, tab: usize) {
+        // The Backgrounds folder is there to drop pictures into (Theme ▸ Background),
+        // even when this run's startup did not make it.
+        crate::background::ensure_folder();
         let st = &mut self.state.settings;
         if st.tab != tab {
             st.scroll = 0.0;
@@ -6371,6 +6383,32 @@ impl App {
                         self.browser_scroll_drag(y0, scroll0);
                     }
                 }
+                Drag::SettingsPending { x0, y0, scroll0, table, scrolling, .. } => {
+                    let (dx, dy) = (x - x0, y - y0);
+                    let slop = self.touch_slop();
+                    if !scrolling && dx.abs().max(dy.abs()) < slop {
+                        // Still a possible tap: the finger has not travelled past the slop.
+                    } else if !scrolling && dy.abs() < dx.abs() {
+                        // Sideways past the slop: not a scroll, and no longer a tap either —
+                        // the control it started on must not fire on the release.
+                        self.drag = Some(Drag::SettingsPending { x0, y0, scroll0, table, pending: None, scrolling: false });
+                    } else {
+                        // The page (or table) follows the finger, the slop's travel taken
+                        // out so it does not jump when the scroll commits, and the content
+                        // is back where it was when the finger returns to the press point.
+                        let eff = if dy.abs() <= slop { 0.0 } else { dy - slop * dy.signum() };
+                        if table {
+                            let max = self.state.plugdb.rows.len().saturating_sub(views::settings::TABLE_ROWS);
+                            let top = ((scroll0 - eff) / views::settings::TABLE_ROW_H).round().clamp(0.0, max as f32);
+                            self.state.plugdb.top = top as usize;
+                        } else {
+                            let max = views::settings::max_scroll(&self.state);
+                            self.state.settings.scroll = (scroll0 - eff).clamp(0.0, max);
+                        }
+                        self.drag = Some(Drag::SettingsPending { x0, y0, scroll0, table, pending: None, scrolling: true });
+                        self.damage_rect(views::settings::rect(&self.state));
+                    }
+                }
                 Drag::LimitKeys => {
                     let k = views::piano_dlg::kb_key(&self.state, x, y, false);
                     crate::piano_dlg::set_green(&mut self.state, k);
@@ -6591,6 +6629,61 @@ impl App {
             self.hover_submenu();
         }
         changed
+    }
+
+    /// Whether a touch press on `a` at (`x`, `y`) starts a settings scroll drag
+    /// (`Drag::SettingsPending`), and whether it scrolls the plugin table instead of the
+    /// page. Only the page area under the tabs, only while the target actually overflows,
+    /// and never over a drag control (sliders, knobs, the PPI/UI-scale bars, value boxes,
+    /// picker parts): those keep the finger, and the page scrolls from everywhere else —
+    /// body, labels, checks, buttons, combos, tiles, group headers, greyed-out controls.
+    /// An open colour/name/curve panel keeps the old press behaviour whole.
+    fn settings_touch_scroll(&self, a: &Action, x: f32, y: f32) -> Option<bool> {
+        use crate::views::midi_page::MAct;
+        use crate::views::settings::{self, Plug, SAct};
+        let st = &self.state.settings;
+        if !st.open || st.picker.is_some() || st.wave_picker.is_some() || st.name_edit.is_some() || self.state.midi.curve.is_some() {
+            return None;
+        }
+        if !settings::page_area(&self.state).contains(x, y) {
+            return None;
+        }
+        let table = match a {
+            Action::Placeholder(_) => false,
+            Action::Settings(sa) => match sa {
+                SAct::Plug(Plug::Table | Plug::Row(_) | Plug::Star(_) | Plug::Show(_)) => true,
+                SAct::Body
+                | SAct::Check(_)
+                | SAct::Group(_)
+                | SAct::Button(_)
+                | SAct::Skin(_)
+                | SAct::Preset(_)
+                | SAct::Swatch(..)
+                | SAct::WaveColourMenu(..)
+                | SAct::Combo(..)
+                | SAct::Info(_)
+                | SAct::Genres(..)
+                | SAct::Number(_)
+                | SAct::FolderPick(_)
+                | SAct::FolderCell(..)
+                | SAct::Plug(Plug::Folder(_) | Plug::Remove(_) | Plug::Prefer(_) | Plug::Sort(_) | Plug::Find) => false,
+                SAct::Midi(m)
+                    if !m.is_value()
+                        && !matches!(m, MAct::CurveBody | MAct::CurveClose | MAct::CurveReset | MAct::CurveAccept | MAct::CurveHandle(_)) =>
+                {
+                    false
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // The table scrolls only while it overflows; a press on it scrolls the page
+        // instead when the table fits but the page does not. Nothing overflows: the
+        // press keeps its old behaviour whole.
+        if table && self.state.plugdb.rows.len() > settings::TABLE_ROWS {
+            return Some(true);
+        }
+        (settings::max_scroll(&self.state) > 0.0).then_some(false)
     }
 
     /// Plain buttons, switches and menu entries act on the release over the same control instead of on the press, like
@@ -6895,10 +6988,21 @@ impl App {
             self.raise_under_mouse();
         }
         if let Some(a) = action {
-            if self.acts_on_release(&a) {
-                self.armed = Some(a);
-            } else {
-                self.act(a);
+            // A finger on the settings page: the press waits (`Drag::SettingsPending`) —
+            // a vertical drag scrolls the page, a tap runs the control on the release.
+            // A mouse press keeps acting at once, as before.
+            let scroll = if self.touch_press { self.settings_touch_scroll(&a, x, y) } else { None };
+            match scroll {
+                Some(table) => {
+                    let scroll0 = if table {
+                        self.state.plugdb.top as f32 * views::settings::TABLE_ROW_H
+                    } else {
+                        self.state.settings.scroll
+                    };
+                    self.drag = Some(Drag::SettingsPending { x0: x, y0: y, scroll0, table, pending: Some(a), scrolling: false });
+                }
+                None if self.acts_on_release(&a) => self.armed = Some(a),
+                None => self.act(a),
             }
         }
         self.rack_pending();
@@ -7379,6 +7483,11 @@ impl App {
         // A touch long-press synthesizes this right press: read and clear the flag first, so a
         // plain mouse right-click never inherits it.
         let touch_right = std::mem::take(&mut self.touch_right);
+        // A long-press on the settings page takes over from its pending press: the tap
+        // must not also run on the lift (a theme tile's menu, say).
+        if matches!(self.drag, Some(Drag::SettingsPending { .. })) {
+            self.drag = None;
+        }
         self.close_song_info();
         // A right press opens the long-press menu (or the tool's own behaviour): the tap
         // bar goes, it never shares the screen with a menu.
@@ -8071,6 +8180,20 @@ impl App {
                     }
                 }
             }
+            Some(Drag::SettingsPending { pending: Some(a), .. }) => {
+                // A tap on the settings page: the finger never scrolled, so the pressed
+                // control runs now, if the lift is over it (as an armed button does) —
+                // combos and tiles included, which a mouse press runs at once. A
+                // long-press's lift is not a tap (`touch_press` is off for it, and the
+                // long-press already cancelled the pending press).
+                if self.touch_press {
+                    let (x, y) = self.mouse;
+                    if self.top_hit(x, y).is_some_and(|h| h.action == a) {
+                        self.act(a);
+                        self.rack_pending();
+                    }
+                }
+            }
             _ => {}
         }
         if had_overlay {
@@ -8646,8 +8769,7 @@ impl App {
             return None;
         }
         if matches!(area, Some(Action::Settings(_) | Action::Scrollbar(Scroll::Settings))) {
-            let s = &self.state;
-            let max = (views::settings::content_h(s) - views::settings::page_h(s)).max(0.0);
+            let max = views::settings::max_scroll(&self.state);
             self.state.settings.scroll = (self.state.settings.scroll - (dy + dx) * 63.0).min(max).max(0.0);
             return None;
         }
@@ -16333,6 +16455,173 @@ mod tests {
         assert!(top + crate::views::settings::TABLE_ROWS <= 80);
         drag(&mut app, &mut c, Scroll::PlugTable, 2000.0);
         assert_eq!(app.state.plugdb.top, 80 - crate::views::settings::TABLE_ROWS, "to the last row, no further");
+    }
+
+    /// A finger drags the settings page (v0.13.47): it scrolled by wheel and scroll bar
+    /// only, so on a phone-height window the lower groups were unreachable (Theme ▸
+    /// Background, the user's "gabisa di scroll", 2026-12-22). A mostly vertical drag
+    /// scrolls and fires nothing, a tap runs the control, a slider keeps its drag, and a
+    /// mouse drag does not scroll.
+    #[test]
+    fn a_finger_drag_scrolls_the_settings_page() {
+        use crate::views::settings::{self, SAct, THEME};
+        // A phone-height canvas: the settings window shrinks to fit and the Theme page
+        // (skins, themes, adjustments, options, background) is far taller than it.
+        let Ok(mut c) = Canvas::new(1000, 440, 1.0) else { return };
+        let mut app = App::new(None);
+        app.open_settings(THEME);
+        frame(&mut app, &mut c, None);
+        let max = settings::max_scroll(&app.state);
+        assert!(max > 88.0, "the Theme page overflows a phone-height window: {max}");
+        let area = settings::page_area(&app.state);
+        let bg_combo = |app: &App| {
+            app.hits.iter().rev().find_map(|h| match &h.action {
+                Action::Settings(SAct::Combo(label, ..)) if *label == settings::BACKGROUND_PICTURE => Some(h.rect),
+                _ => None,
+            })
+        };
+        assert!(bg_combo(&app).map_or(true, |r| !area.contains(r.cx(), r.cy())), "the Background combo starts below the fold");
+        // Drag up from the page's left margin (the body): the page follows the finger,
+        // the touch slop (32 px at scale 1) taken out so it does not jump.
+        app.touch_press = true;
+        let (px, py) = (area.x + 10.0, area.y + 60.0);
+        app.mouse_move(px, py);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::SettingsPending { .. })), "the press waits");
+        app.mouse_move(px, py - 120.0);
+        assert_eq!(app.state.settings.scroll, 88.0, "the page followed the finger");
+        app.mouse_move(px, py - 4000.0);
+        assert_eq!(app.state.settings.scroll, max, "to the bottom, no further");
+        app.mouse_up();
+        frame(&mut app, &mut c, None);
+        // The Background group is reachable now: a tap on its combo opens the menu.
+        let combo = bg_combo(&app).expect("the Background combo is painted");
+        assert!(area.contains(combo.cx(), combo.cy()), "and inside the page area");
+        app.mouse_move(combo.cx(), combo.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert!(app.state.playlist.popup.is_some(), "a tap opens the Background picture menu");
+        app.state.playlist.popup = None;
+        frame(&mut app, &mut c, None);
+        // A drag starting on the combo scrolls instead, and opens nothing.
+        let combo = bg_combo(&app).unwrap();
+        app.mouse_move(combo.cx(), combo.cy());
+        app.mouse_down();
+        app.mouse_move(combo.cx(), combo.cy() + 150.0);
+        assert_eq!(app.state.settings.scroll, max - 118.0, "the drag scrolled the page back");
+        app.mouse_up();
+        assert!(app.state.playlist.popup.is_none(), "a scroll drag opens no menu");
+        // The Background dim slider keeps its own drag: the value follows, the page stays.
+        app.state.settings.scroll = max;
+        frame(&mut app, &mut c, None);
+        let slider = app
+            .hits
+            .iter()
+            .rev()
+            .find_map(|h| match &h.action {
+                Action::Settings(SAct::Slider(label, ..)) if *label == "Background dim" => Some(h.rect),
+                _ => None,
+            })
+            .expect("the Background dim slider is painted");
+        let dim0 = crate::background::dim();
+        app.mouse_move(slider.x + 10.0, slider.cy());
+        app.mouse_down();
+        app.mouse_move(slider.x + 90.0, slider.cy());
+        assert_ne!(crate::background::dim(), dim0, "the slider followed the finger");
+        assert_eq!(app.state.settings.scroll, max, "and the page did not scroll");
+        app.mouse_up();
+        crate::prefs::set_slider(&crate::prefs::BACKGROUND_DIM, dim0);
+        // A mouse drag on the page does not scroll it (the wheel and the bar do).
+        app.touch_press = false;
+        app.state.settings.scroll = 0.0;
+        frame(&mut app, &mut c, None);
+        app.mouse_move(px, py);
+        app.mouse_down();
+        app.mouse_move(px, py - 200.0);
+        app.mouse_up();
+        assert_eq!(app.state.settings.scroll, 0.0, "a mouse drag leaves the page where it was");
+    }
+
+    /// The same finger drag on the other pages (v0.13.47): a check still taps, a drag
+    /// from it scrolls without toggling, and the plugin table scrolls under the finger
+    /// without its star firing.
+    #[test]
+    fn a_finger_drag_scrolls_the_other_settings_pages() {
+        use crate::views::settings::{self, Plug, SAct, GENERAL, PLUGINS};
+        let Ok(mut c) = Canvas::new(1000, 700, 1.0) else { return };
+        let mut app = App::new(None);
+        app.touch_press = true;
+        app.open_settings(GENERAL);
+        frame(&mut app, &mut c, None);
+        assert!(settings::max_scroll(&app.state) > 0.0, "the General page overflows too");
+        let area = settings::page_area(&app.state);
+        let (label, check) = app
+            .hits
+            .iter()
+            .rev()
+            .find_map(|h| match &h.action {
+                Action::Settings(SAct::Check(label)) if area.contains(h.rect.cx(), h.rect.cy()) => {
+                    crate::prefs::find_check(label).map(|_| (*label, h.rect))
+                }
+                _ => None,
+            })
+            .expect("a declared check is painted on the General page");
+        let declared = crate::prefs::find_check(label).unwrap();
+        let before = crate::prefs::check(declared);
+        // A tap toggles it, and back.
+        for want in [!before, before] {
+            app.mouse_move(check.cx(), check.cy());
+            app.mouse_down();
+            app.mouse_up();
+            assert_eq!(crate::prefs::check(declared), want, "a tap toggles {label}");
+            frame(&mut app, &mut c, None);
+        }
+        // A drag from it scrolls the page and leaves the check alone.
+        app.mouse_move(check.cx(), check.cy());
+        app.mouse_down();
+        app.mouse_move(check.cx(), check.cy() - 150.0);
+        assert!(app.state.settings.scroll > 0.0, "the drag scrolled the General page");
+        app.mouse_up();
+        assert_eq!(crate::prefs::check(declared), before, "and did not toggle {label}");
+        // The plugin table: scroll the page to it, then drag the table itself.
+        app.open_settings(PLUGINS);
+        let row = |i: usize| crate::plugin_db::TableRow {
+            uid: format!("u{i}"),
+            name: format!("Plugin {i}"),
+            format: "CLAP",
+            kind: "Effect",
+            vendor: String::new(),
+            status: String::new(),
+            file: String::new(),
+            path: String::new(),
+            note: String::new(),
+            favorite: false,
+            shown: true,
+            dim: false,
+            toggles: true,
+        };
+        app.state.plugdb.rows = (0..80).map(row).collect();
+        app.state.plugdb.all_rows = app.state.plugdb.rows.clone();
+        app.state.settings.scroll = settings::max_scroll(&app.state);
+        frame(&mut app, &mut c, None);
+        let area = settings::page_area(&app.state);
+        let star = app
+            .hits
+            .iter()
+            .rev()
+            .find_map(|h| match &h.action {
+                Action::Settings(SAct::Plug(Plug::Star(i))) if area.contains(h.rect.cx(), h.rect.cy()) => Some((*i, h.rect)),
+                _ => None,
+            })
+            .expect("a table star is painted");
+        let uid = app.state.plugdb.rows[star.0].uid.clone();
+        assert!(!app.state.plugdb.prefs.is_favorite(&uid));
+        app.mouse_move(star.1.cx(), star.1.cy());
+        app.mouse_down();
+        app.mouse_move(star.1.cx(), star.1.cy() - 170.0);
+        assert!(app.state.plugdb.top > 0, "the drag scrolled the plugin table");
+        app.mouse_up();
+        assert!(!app.state.plugdb.prefs.is_favorite(&uid), "and did not star the row it started on");
     }
 
     /// The system's close shortcut closes the settings window, then the tool window in front, one per press; a
